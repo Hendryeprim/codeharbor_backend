@@ -1,5 +1,4 @@
 import prisma from '../database/prisma.js';
-import { seedGenAiCurriculum } from '../scripts/seed-genai.js';
 import { executeCodeSnippet, executeMultiFileProject, detectLanguageFromFilename } from '../services/codeExecutionService.js';
 import { fetchGithubRepoFiles, buildWorkspaceZipBuffer } from '../services/githubRepoService.js';
 import {
@@ -1012,8 +1011,6 @@ export const getAdminSkills = async (req, res, next) => {
         }).catch(() => {});
       }
 
-      await seedGenAiCurriculum().catch(() => {});
-
       skills = await prisma.skill.findMany({
         orderBy: { name: 'asc' },
         include: {
@@ -1028,10 +1025,19 @@ export const getAdminSkills = async (req, res, next) => {
         },
       });
     } else {
-      // Ensure Gen AI skill and tasks exist even if other skills were already created
+      // Ensure Gen AI skill exists as an empty track if not present yet
       const genAi = skills.find((s) => s.slug === 'gen-ai');
-      if (!genAi || genAi.tasks.length === 0) {
-        await seedGenAiCurriculum().catch(() => {});
+      if (!genAi) {
+        await prisma.skill.upsert({
+          where: { slug: 'gen-ai' },
+          update: {},
+          create: {
+            name: 'Gen AI',
+            slug: 'gen-ai',
+            description: 'Generative AI, Large Language Models (LLMs), Prompt Engineering, and AI Agents',
+          },
+        }).catch(() => {});
+
         skills = await prisma.skill.findMany({
           orderBy: { name: 'asc' },
           include: {

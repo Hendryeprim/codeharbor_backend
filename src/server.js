@@ -2,7 +2,6 @@ import { execSync } from 'node:child_process';
 import app from './app.js';
 import { config } from './config/index.js';
 import prisma from './database/prisma.js';
-import { seedGenAiCurriculum } from './scripts/seed-genai.js';
 
 const freePortIfOccupied = (port) => {
   try {
@@ -75,11 +74,6 @@ const startServer = async () => {
         create: { name: s.name, slug: s.slug, description: s.description },
       }).catch(() => {});
     }
-
-    // Ensure Gen AI curriculum tasks are populated
-    await seedGenAiCurriculum().catch((seedErr) => {
-      console.warn('Gen AI curriculum seeding note:', seedErr.message);
-    });
 
     const server = await bindServerWithRetry(config.port, 2);
 
