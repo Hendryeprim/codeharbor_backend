@@ -229,13 +229,17 @@ export const executeCodeSnippet = async ({ language = 'python', code = '', timeo
   fs.mkdirSync(workDir, { recursive: true });
 
   try {
-    // 2. Python / Data Analysis / Software Testing
+    // 2. Python / Data Analysis / Software Testing / Gen AI
     if (
       normLang === 'python' ||
       normLang === 'data analysis' ||
       normLang === 'data-analysis' ||
       normLang === 'software testing' ||
       normLang === 'software-testing' ||
+      normLang === 'gen ai' ||
+      normLang === 'gen-ai' ||
+      normLang === 'generative ai' ||
+      normLang === 'ai' ||
       normLang === 'py'
     ) {
       const scriptPath = path.join(workDir, 'solution.py');

@@ -1,4 +1,5 @@
 import prisma from '../database/prisma.js';
+import { seedGenAiCurriculum } from '../scripts/seed-genai.js';
 import { executeCodeSnippet, executeMultiFileProject, detectLanguageFromFilename } from '../services/codeExecutionService.js';
 import { fetchGithubRepoFiles, buildWorkspaceZipBuffer } from '../services/githubRepoService.js';
 import {
@@ -114,6 +115,29 @@ export const getSkillProjectTemplate = (skillNameOrSlug) => {
         'Data-Driven & Parameterized Test Execution',
         'Automated Defect & Test Run HTML Reporting',
         'Performance & Boundary Condition Stress Testing',
+      ],
+    };
+  }
+  if (s.includes('gen') || s.includes('ai') || s.includes('llm') || s.includes('generative')) {
+    return {
+      skillName: 'Gen AI',
+      skillSlug: 'gen-ai',
+      title: 'Generative AI & Autonomous Agent Workflow System',
+      description: 'End-to-end Generative AI platform: prompt engineering, RAG (Retrieval-Augmented Generation) with vector embeddings, LLM guardrails, and autonomous tool-calling agents.',
+      projectType: 'Real-Time Project',
+      framework: 'LangChain / LlamaIndex / Python',
+      database: 'PostgreSQL (pgvector) / ChromaDB',
+      frontend: 'Streamlit / Next.js AI Copilot Dashboard',
+      difficulty: 'Medium',
+      priority: 'High',
+      objective: 'Develop production-ready Gen AI applications featuring multi-turn conversational agents with memory, vector search retrieval, and tool-calling execution.',
+      technicalRequirements: 'Python 3.10+, LangChain, OpenAI / Gemini API, pgvector / ChromaDB, PyTest for LLM evaluation, Pydantic guardrail schemas.',
+      requirements: [
+        'Structured Prompt Engineering & JSON Output Validation',
+        'Document Chunking & Vector Embedding Cosine Search',
+        'RAG Knowledge Base Pipeline with Grounded Source Citations',
+        'Conversational Memory Buffer with Automatic Older-Turn Summarization',
+        'ReAct Pattern Autonomous Agent with Tool-Calling & Guardrails',
       ],
     };
   }
@@ -242,6 +266,8 @@ export const syncEmployeePrimarySkillTrack = async (employeeProfileId, primarySk
     targetSlug = 'data-analysis';
   } else if (normalized.includes('test') || normalized.includes('qa')) {
     targetSlug = 'software-testing';
+  } else if (normalized.includes('gen') || normalized.includes('ai') || normalized.includes('llm') || normalized.includes('generative')) {
+    targetSlug = 'gen-ai';
   } else if (normalized.includes('python') || normalized.includes('django')) {
     targetSlug = 'python';
   } else if (normalized.includes('java') || normalized.includes('spring')) {
@@ -962,7 +988,7 @@ export const getAdminSkills = async (req, res, next) => {
       },
     });
 
-    // If no skills exist yet, auto-create the 5 core foundational skills
+    // If no skills exist yet, auto-create the core foundational skills
     if (!skills || skills.length === 0) {
       const coreSkills = [
         { name: 'Python', slug: 'python', description: 'Python programming & problem solving' },
@@ -970,6 +996,7 @@ export const getAdminSkills = async (req, res, next) => {
         { name: 'SQL', slug: 'sql', description: 'Relational database queries & data management' },
         { name: 'Data Analysis', slug: 'data-analysis', description: 'Data analytics, reporting, and metrics' },
         { name: 'Software Testing', slug: 'software-testing', description: 'Quality assurance, test cases, and validation' },
+        { name: 'Gen AI', slug: 'gen-ai', description: 'Generative AI, Large Language Models (LLMs), Prompt Engineering, RAG, and AI Agent workflows' },
       ];
       for (const s of coreSkills) {
         await prisma.skill.upsert({
@@ -978,6 +1005,8 @@ export const getAdminSkills = async (req, res, next) => {
           create: { name: s.name, slug: s.slug, description: s.description },
         }).catch(() => {});
       }
+
+      await seedGenAiCurriculum().catch(() => {});
 
       skills = await prisma.skill.findMany({
         orderBy: { name: 'asc' },
@@ -992,6 +1021,25 @@ export const getAdminSkills = async (req, res, next) => {
           },
         },
       });
+    } else {
+      // Ensure Gen AI skill and tasks exist even if other skills were already created
+      const genAi = skills.find((s) => s.slug === 'gen-ai');
+      if (!genAi || genAi.tasks.length === 0) {
+        await seedGenAiCurriculum().catch(() => {});
+        skills = await prisma.skill.findMany({
+          orderBy: { name: 'asc' },
+          include: {
+            tasks: true,
+            employeeTracks: {
+              include: {
+                employeeProfile: {
+                  include: { user: { select: { id: true, name: true, email: true } } },
+                },
+              },
+            },
+          },
+        });
+      }
     }
 
     const formatted = skills.map((s) => ({

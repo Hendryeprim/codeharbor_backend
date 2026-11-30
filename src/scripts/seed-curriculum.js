@@ -1,4 +1,5 @@
 import prisma from '../database/prisma.js';
+import { genAiSkillDefinition } from './seed-genai.js';
 
 export const defaultSkills = [
   {
@@ -623,6 +624,7 @@ print("Status: PRODUCTION READY")
       },
     ],
   },
+  genAiSkillDefinition,
 ];
 
 export async function seedCurriculumDatabase() {

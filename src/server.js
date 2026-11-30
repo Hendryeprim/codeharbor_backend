@@ -2,6 +2,7 @@ import { execSync } from 'node:child_process';
 import app from './app.js';
 import { config } from './config/index.js';
 import prisma from './database/prisma.js';
+import { seedGenAiCurriculum } from './scripts/seed-genai.js';
 
 const freePortIfOccupied = (port) => {
   try {
@@ -58,13 +59,14 @@ const startServer = async () => {
     await prisma.$connect();
     console.log('✓ Successfully connected to PostgreSQL database (coderharbor_db)');
 
-    // Ensure core skill tracks exist (without any pre-seeded sample tasks)
+    // Ensure core skill tracks exist (including Gen AI)
     const coreSkills = [
       { name: 'Python', slug: 'python', description: 'Python programming & problem solving' },
       { name: 'Java', slug: 'java', description: 'Java object-oriented application development' },
       { name: 'SQL', slug: 'sql', description: 'Relational database queries & data management' },
       { name: 'Data Analysis', slug: 'data-analysis', description: 'Data analytics, reporting, and metrics' },
       { name: 'Software Testing', slug: 'software-testing', description: 'Quality assurance, test cases, and validation' },
+      { name: 'Gen AI', slug: 'gen-ai', description: 'Generative AI, LLMs, prompt engineering, RAG, and AI agents' },
     ];
     for (const s of coreSkills) {
       await prisma.skill.upsert({
@@ -73,6 +75,11 @@ const startServer = async () => {
         create: { name: s.name, slug: s.slug, description: s.description },
       }).catch(() => {});
     }
+
+    // Ensure Gen AI curriculum tasks are populated
+    await seedGenAiCurriculum().catch((seedErr) => {
+      console.warn('Gen AI curriculum seeding note:', seedErr.message);
+    });
 
     const server = await bindServerWithRetry(config.port, 2);
 
