@@ -180,6 +180,12 @@ export const autoAssignSkillProjectToEmployee = async (employeeProfileId, skillN
   });
   if (!profile) return null;
 
+  const targetSkill = (skillName || profile.primarySkill || '').toLowerCase();
+  // User explicit instruction: For Gen AI, do NOT auto-create/auto-upload projects. Admin will create and assign manually.
+  if (targetSkill.includes('gen') || targetSkill.includes('ai') || targetSkill.includes('generative')) {
+    return null;
+  }
+
   const template = getSkillProjectTemplate(skillName || profile.primarySkill);
 
   // Check if employee already has an assignment for this project title or skill

@@ -57,8 +57,9 @@ export const getEmployeeDashboard = async (req, res, next) => {
       orderBy: { assignedAt: 'desc' },
     });
 
-    // Self-healing: if employee has no assigned projects yet but has a primarySkill, automatically assign skill project
-    if (assignments.length === 0 && profile.primarySkill) {
+    // Self-healing: if employee has no assigned projects yet but has a primarySkill, automatically assign skill project (except Gen AI)
+    const isGenAi = (profile.primarySkill || '').toLowerCase().includes('gen') || (profile.primarySkill || '').toLowerCase().includes('ai');
+    if (assignments.length === 0 && profile.primarySkill && !isGenAi) {
       await autoAssignSkillProjectToEmployee(profile.id, profile.primarySkill).catch(() => {});
       assignments = await prisma.projectAssignment.findMany({
         where: { employeeProfileId: profile.id },
@@ -200,8 +201,9 @@ export const getMyProjects = async (req, res, next) => {
       orderBy: { assignedAt: 'desc' },
     });
 
-    // Self-healing: if employee has no assigned projects yet but has a primarySkill, automatically assign skill project
-    if (assignments.length === 0 && profile.primarySkill) {
+    // Self-healing: if employee has no assigned projects yet but has a primarySkill, automatically assign skill project (except Gen AI)
+    const isGenAi = (profile.primarySkill || '').toLowerCase().includes('gen') || (profile.primarySkill || '').toLowerCase().includes('ai');
+    if (assignments.length === 0 && profile.primarySkill && !isGenAi) {
       await autoAssignSkillProjectToEmployee(profile.id, profile.primarySkill).catch(() => {});
       assignments = await prisma.projectAssignment.findMany({
         where,
