@@ -168,6 +168,28 @@ export const buildSafeEnv = (workspaceDir, venvInfo = null) => {
     env.VIRTUAL_ENV = venvInfo.venvDir;
   }
 
+  // Safely load workspace-local .env (if employee created one for API keys like GEMINI_API_KEY / OPENAI_API_KEY)
+  try {
+    const wsEnvPath = path.join(workspaceDir, '.env');
+    if (fs.existsSync(wsEnvPath)) {
+      const lines = fs.readFileSync(wsEnvPath, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const eqIdx = trimmed.indexOf('=');
+        if (eqIdx <= 0) continue;
+        const k = trimmed.slice(0, eqIdx).trim();
+        let v = trimmed.slice(eqIdx + 1).trim();
+        if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+          v = v.slice(1, -1);
+        }
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && !(k in env)) {
+          env[k] = v;
+        }
+      }
+    }
+  } catch (_) {}
+
   return env;
 };
 

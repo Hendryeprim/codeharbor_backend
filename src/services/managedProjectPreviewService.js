@@ -7,6 +7,7 @@ import AdmZip from 'adm-zip';
 import prisma from '../database/prisma.js';
 import { PREVIEWS_DIR } from './previewService.js';
 import { getSystemPythonCommand, detectVenv } from './pythonEnvService.js';
+import { executePlsql } from './plsqlExecutionService.js';
 
 const execAsync = promisify(exec);
 
@@ -787,7 +788,7 @@ export const generateManagedProjectPreview = async (options = {}) => {
       const files = fs.readdirSync(targetDir, { recursive: true }).map((f) => normalize(f));
       const hasPython = files.some((f) => f.endsWith('.py'));
       const hasJava = files.some((f) => f.endsWith('.java') || f.endsWith('pom.xml'));
-      const hasSql = files.some((f) => f.endsWith('.sql'));
+      const hasSql = files.some((f) => /\.(sql|pls|plsql)$/i.test(f));
       const isGenAi = detectGenAiProject({ project, targetDir, files });
 
       // CASE A: Direct Static Web Application (e.g. love-site, web templates)
@@ -1023,13 +1024,29 @@ export const generateManagedProjectPreview = async (options = {}) => {
         executionStatus = 'COMPLETED';
         buildStatus = 'PASSED';
       }
-      // CASE E: SQL Project
+      // CASE E: SQL / PL/SQL Project
       else if (hasSql) {
-        logBuffer.push(`✓ Detected: SQL Database Scripts`);
-        const sqlFiles = files.filter((f) => f.endsWith('.sql'));
-        logBuffer.push(`$ executing ${sqlFiles.length} SQL script(s)...`);
+        logBuffer.push(`✓ Detected: SQL / PL/SQL Database Scripts`);
+        const sqlFiles = files.filter((f) => /\.(sql|pls|plsql)$/i.test(f));
+        logBuffer.push(`$ executing ${sqlFiles.length} SQL / PL/SQL script(s)...`);
 
-        const consoleOutput = `[Database Query Output]\nVerified ${sqlFiles.length} SQL scripts:\n${sqlFiles.map((s) => ' - ' + s).join('\n')}\nSchema and constraints validated successfully.`;
+        const combinedScript = sqlFiles
+          .map((rel) => {
+            try {
+              return fs.readFileSync(path.join(targetDir, rel), 'utf8');
+            } catch (_) {
+              return '';
+            }
+          })
+          .filter(Boolean)
+          .join('\n\n');
+
+        const plsqlRes = await executePlsql(combinedScript, 12000);
+        const consoleOutput =
+          plsqlRes.stdout ||
+          plsqlRes.stderr ||
+          `[Database Query Output]\nVerified ${sqlFiles.length} script(s):\n${sqlFiles.map((s) => ' - ' + s).join('\n')}`;
+
         logBuffer.push(consoleOutput);
         fs.writeFileSync(
           path.join(targetDir, 'index.html'),
@@ -1043,7 +1060,7 @@ export const generateManagedProjectPreview = async (options = {}) => {
           'utf8'
         );
         executionStatus = 'COMPLETED';
-        buildStatus = 'PASSED';
+        buildStatus = plsqlRes.success ? 'PASSED' : 'FAILED';
       }
     } else {
       // Source acquired fallback: Render clean live application UI template

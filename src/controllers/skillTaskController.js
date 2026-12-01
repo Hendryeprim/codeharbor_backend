@@ -49,6 +49,29 @@ export const getSkillProjectTemplate = (skillNameOrSlug) => {
       ],
     };
   }
+  if (s.includes('plsql') || s.includes('pl/sql') || s.includes('pl-sql')) {
+    return {
+      skillName: 'PL/SQL',
+      skillSlug: 'plsql',
+      title: 'Enterprise Oracle & PostgreSQL PL/SQL Stored Procedures Suite',
+      description: 'Design and implement procedural database logic with PL/SQL stored procedures, cursors, triggers, functions, exception handling, and ACID transactions.',
+      projectType: 'Real-Time Project',
+      framework: 'PL/SQL / PL/pgSQL',
+      database: 'Oracle / PostgreSQL',
+      frontend: 'Database Procedure Console',
+      difficulty: 'Medium',
+      priority: 'High',
+      objective: 'Develop modular stored procedures, functions, explicit cursors, triggers, and exception-handled PL/SQL transaction blocks.',
+      technicalRequirements: 'PL/SQL / PostgreSQL 14+, DBMS_OUTPUT logging, parameterized procedures, cursors, triggers, and exception handling.',
+      requirements: [
+        'Anonymous & Named PL/SQL Blocks with Variables & Loops',
+        'Explicit Cursors & Row-by-Row Processing',
+        'Stored Procedures, Functions & Exception Handling (NO_DATA_FOUND, OTHERS)',
+        'Audit Triggers & Automated Data Validation',
+        'Transaction Control (COMMIT / ROLLBACK) & Reporting Output',
+      ],
+    };
+  }
   if (s.includes('sql') || s.includes('database')) {
     return {
       skillName: 'SQL',
@@ -268,7 +291,9 @@ export const syncEmployeePrimarySkillTrack = async (employeeProfileId, primarySk
   // Smart matching with aliases
   const normalized = trimmed.toLowerCase();
   let targetSlug = normalized.replace(/\s+/g, '-');
-  if (normalized.includes('data') || normalized.includes('analyst') || normalized.includes('analysis')) {
+  if (normalized.includes('plsql') || normalized.includes('pl/sql') || normalized.includes('pl-sql')) {
+    targetSlug = 'plsql';
+  } else if (normalized.includes('data') || normalized.includes('analyst') || normalized.includes('analysis')) {
     targetSlug = 'data-analysis';
   } else if (normalized.includes('test') || normalized.includes('qa')) {
     targetSlug = 'software-testing';
@@ -707,7 +732,12 @@ export const downloadMyTaskWorkspaceZip = async (req, res, next) => {
     }
 
     if (!filesToZip || filesToZip.length === 0) {
-      const ext = task.skill?.slug === 'sql' ? 'sql' : task.skill?.slug === 'java' ? 'java' : 'py';
+      const ext =
+        task.skill?.slug === 'sql' || task.skill?.slug === 'plsql'
+          ? 'sql'
+          : task.skill?.slug === 'java'
+          ? 'java'
+          : 'py';
       filesToZip = [{ filename: `solution.${ext}`, content: task.initialCode || '' }];
     }
 
@@ -745,10 +775,19 @@ export const runTaskCode = async (req, res, next) => {
 
     let result;
     const isGenAiSkill = task.skill.slug === 'gen-ai' || (task.skill.name || '').toLowerCase().includes('gen');
+    const isPlsqlSkill =
+      task.skill.slug === 'plsql' ||
+      (task.skill.name || '').toLowerCase().includes('plsql') ||
+      (task.skill.name || '').toLowerCase().includes('pl/sql');
     const targetLang = entryFile
       ? detectLanguageFromFilename(entryFile, task.skill.slug)
       : task.skill.slug;
-    const effectiveLang = isGenAiSkill && targetLang === 'python' ? 'gen-ai' : targetLang;
+    const effectiveLang =
+      isGenAiSkill && targetLang === 'python'
+        ? 'gen-ai'
+        : isPlsqlSkill && (targetLang === 'sql' || targetLang === 'plsql')
+        ? 'plsql'
+        : targetLang;
 
     // Check if employee has an active venv in their workspace
     const workspaceDir = getTaskWorkspaceDir(req.user.id, taskId);
@@ -1009,6 +1048,7 @@ export const getAdminSkills = async (req, res, next) => {
         { name: 'Python', slug: 'python', description: 'Python programming & problem solving' },
         { name: 'Java', slug: 'java', description: 'Java object-oriented application development' },
         { name: 'SQL', slug: 'sql', description: 'Relational database queries & data management' },
+        { name: 'PL/SQL', slug: 'plsql', description: 'Procedural SQL, stored procedures, cursors, triggers, and packages' },
         { name: 'Data Analysis', slug: 'data-analysis', description: 'Data analytics, reporting, and metrics' },
         { name: 'Software Testing', slug: 'software-testing', description: 'Quality assurance, test cases, and validation' },
         { name: 'Gen AI', slug: 'gen-ai', description: 'Generative AI, Large Language Models (LLMs), Prompt Engineering, RAG, and AI Agent workflows' },
@@ -1035,19 +1075,32 @@ export const getAdminSkills = async (req, res, next) => {
         },
       });
     } else {
-      // Ensure Gen AI skill exists as an empty track if not present yet
-      const genAi = skills.find((s) => s.slug === 'gen-ai');
-      if (!genAi) {
-        await prisma.skill.upsert({
-          where: { slug: 'gen-ai' },
-          update: {},
-          create: {
-            name: 'Gen AI',
-            slug: 'gen-ai',
-            description: 'Generative AI, Large Language Models (LLMs), Prompt Engineering, and AI Agents',
-          },
-        }).catch(() => {});
+      // Ensure Gen AI and PL/SQL skills exist as clean empty tracks if not present yet
+      const ensuredTracks = [
+        {
+          name: 'Gen AI',
+          slug: 'gen-ai',
+          description: 'Generative AI, Large Language Models (LLMs), Prompt Engineering, and AI Agents',
+        },
+        {
+          name: 'PL/SQL',
+          slug: 'plsql',
+          description: 'Procedural SQL, stored procedures, cursors, triggers, and packages',
+        },
+      ];
+      let addedMissing = false;
+      for (const track of ensuredTracks) {
+        if (!skills.find((s) => s.slug === track.slug)) {
+          await prisma.skill.upsert({
+            where: { slug: track.slug },
+            update: {},
+            create: track,
+          }).catch(() => {});
+          addedMissing = true;
+        }
+      }
 
+      if (addedMissing) {
         skills = await prisma.skill.findMany({
           orderBy: { name: 'asc' },
           include: {
@@ -1521,12 +1574,12 @@ export const runAdminSubmissionCode = async (req, res, next) => {
 
     let result;
     if (Array.isArray(sub.projectFiles) && sub.projectFiles.length > 0) {
-      const preferredNames = ['main.py', 'app.py', 'agent.py', 'index.py', 'solution.py', 'Main.java', 'main.sql'];
+      const preferredNames = ['main.py', 'app.py', 'agent.py', 'index.py', 'solution.py', 'Main.java', 'main.sql', 'solution.sql', 'main.pls'];
       const picked =
         preferredNames
           .map((n) => sub.projectFiles.find((f) => (f.filename || f.path || '').toLowerCase() === n.toLowerCase()))
           .find(Boolean) ||
-        sub.projectFiles.find((f) => /\.(py|java|sql|js)$/i.test(f.filename || f.path || '')) ||
+        sub.projectFiles.find((f) => /\.(py|java|sql|pls|plsql|js)$/i.test(f.filename || f.path || '')) ||
         sub.projectFiles[0];
       const entryFile = picked?.filename || picked?.path || 'main.py';
 

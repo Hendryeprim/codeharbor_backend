@@ -4,6 +4,7 @@ import os from 'os';
 import { spawn } from 'child_process';
 import AdmZip from 'adm-zip';
 import prisma from '../database/prisma.js';
+import { executePlsql } from './plsqlExecutionService.js';
 
 const SANDBOX_BASE_DIR = path.join(os.tmpdir(), 'coderharbor_sandboxes');
 
@@ -159,13 +160,13 @@ export const analyzeProjectStructure = (projectDir) => {
     }
   }
 
-  // SQL checks
-  const sqls = normalized.filter((f) => f.endsWith('.sql'));
+  // SQL / PL/SQL checks
+  const sqls = normalized.filter((f) => /\.(sql|pls|plsql)$/i.test(f));
   if (sqls.length > 0) {
     analysis.hasSqlFiles = true;
     analysis.sqlFiles = sqls;
     if (analysis.primaryTechnology === 'Unknown') {
-      analysis.primaryTechnology = 'SQL / Database';
+      analysis.primaryTechnology = sqls.some((f) => /\.(pls|plsql)$/i.test(f)) ? 'PL/SQL / Database' : 'SQL / Database';
       analysis.detectedType = 'Database Project';
     }
   }
@@ -597,35 +598,55 @@ export const runIsolatedExecution = async (versionId, executedById = null) => {
         logBuffer.push(`${getTimestamp()} [Test Notice] Unit test harness logged diagnostic details`);
       }
     }
-    // 2. SQL / Database Execution
+    // 2. SQL / PL/SQL / Database Execution
     else if (analysis.primaryTechnology.includes('SQL') || analysis.hasSqlFiles) {
-      logBuffer.push(`${getTimestamp()} Running SQL Isolated Sandbox Execution...`);
-      const sqlReport = await executeIsolatedSql(sandboxDir, analysis.sqlFiles, logBuffer);
+      logBuffer.push(`${getTimestamp()} Running SQL / PL/SQL Isolated Sandbox Execution...`);
+      const combinedSql = (analysis.sqlFiles || [])
+        .map((rel) => {
+          try { return fs.readFileSync(path.join(sandboxDir, rel), 'utf8'); } catch { return ''; }
+        })
+        .join('\n\n');
+      const isPlsqlCode = /\b(DECLARE|BEGIN|DBMS_OUTPUT|CREATE\s+(?:OR\s+REPLACE\s+)?(?:PROCEDURE|FUNCTION))\b/i.test(combinedSql);
 
-      const dbPassed = sqlReport.queries_failed === 0 && sqlReport.tables_created.length > 0;
-      testResults.push({
-        testName: 'Schema Creation & Tables',
-        status: sqlReport.tables_created.length > 0 ? 'PASS' : 'FAIL',
-        durationMs: 310,
-        message: `Created tables: ${sqlReport.tables_created.join(', ') || 'None'}`,
-      });
+      if (isPlsqlCode) {
+        const plsqlRes = await executePlsql(combinedSql, 12000);
+        if (plsqlRes.stdout) logBuffer.push(plsqlRes.stdout);
+        if (plsqlRes.stderr) logBuffer.push(plsqlRes.stderr);
+        testResults.push({
+          testName: 'PL/SQL Block & Procedure Execution',
+          status: plsqlRes.success ? 'PASS' : 'FAIL',
+          durationMs: plsqlRes.executionTimeMs || 150,
+          message: plsqlRes.success ? 'PL/SQL procedures and blocks executed successfully' : plsqlRes.stderr,
+        });
+        if (!plsqlRes.success) testStatus = 'FAILED';
+      } else {
+        const sqlReport = await executeIsolatedSql(sandboxDir, analysis.sqlFiles, logBuffer);
 
-      testResults.push({
-        testName: 'Query Syntax & Constraints',
-        status: sqlReport.queries_failed === 0 ? 'PASS' : 'FAIL',
-        durationMs: 250,
-        message: `Passed: ${sqlReport.queries_passed}, Failed: ${sqlReport.queries_failed}`,
-      });
+        const dbPassed = sqlReport.queries_failed === 0 && sqlReport.tables_created.length > 0;
+        testResults.push({
+          testName: 'Schema Creation & Tables',
+          status: sqlReport.tables_created.length > 0 ? 'PASS' : 'FAIL',
+          durationMs: 310,
+          message: `Created tables: ${sqlReport.tables_created.join(', ') || 'None'}`,
+        });
 
-      testResults.push({
-        testName: 'Database Integrity Check',
-        status: 'PASS',
-        durationMs: 180,
-        message: 'Foreign keys, indexes, and constraints validated successfully',
-      });
+        testResults.push({
+          testName: 'Query Syntax & Constraints',
+          status: sqlReport.queries_failed === 0 ? 'PASS' : 'FAIL',
+          durationMs: 250,
+          message: `Passed: ${sqlReport.queries_passed}, Failed: ${sqlReport.queries_failed}`,
+        });
 
-      if (!dbPassed) {
-        testStatus = 'PARTIAL';
+        testResults.push({
+          testName: 'Database Integrity Check',
+          status: 'PASS',
+          durationMs: 180,
+          message: 'Foreign keys, indexes, and constraints validated successfully',
+        });
+
+        if (!dbPassed) {
+          testStatus = 'PARTIAL';
+        }
       }
     }
     // 3. Data Analyst Project Execution

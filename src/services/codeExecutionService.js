@@ -3,6 +3,7 @@ import path from 'path';
 import os from 'os';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
+import { executePlsql } from './plsqlExecutionService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -207,18 +208,28 @@ const getPythonCommand = async () => {
 
 export const detectLanguageFromFilename = (filename = '', fallback = 'python') => {
   const lower = String(filename || '').toLowerCase().trim();
+  const fb = (fallback || 'python').toLowerCase().trim();
   if (lower.endsWith('.py')) return 'python';
   if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) return 'javascript';
   if (lower.endsWith('.java')) return 'java';
-  if (lower.endsWith('.sql')) return 'sql';
-  return (fallback || 'python').toLowerCase().trim();
+  if (lower.endsWith('.pls') || lower.endsWith('.plsql')) return 'plsql';
+  if (lower.endsWith('.sql')) {
+    return fb.includes('plsql') || fb.includes('pl/sql') || fb.includes('pl-sql') ? 'plsql' : 'sql';
+  }
+  return fb;
 };
+
+const hasPlsqlConstructs = (code = '') =>
+  /\b(DECLARE|BEGIN|DBMS_OUTPUT|RAISE\s+NOTICE|RAISE_APPLICATION_ERROR|END\s+IF|END\s+LOOP|CREATE\s+(?:OR\s+REPLACE\s+)?(?:PROCEDURE|FUNCTION))\b/i.test(
+    String(code || '')
+  );
 
 /**
  * Main Code Execution API for Employee and Admin Runners
  */
 export const executeCodeSnippet = async ({ language = 'python', code = '', timeoutMs = 8000, pythonBin = null }) => {
   const normLang = (language || '').toLowerCase().trim();
+  const isPlsql = normLang === 'plsql' || normLang === 'pl/sql' || normLang === 'pl-sql';
   const isGenAi =
     normLang === 'gen ai' ||
     normLang === 'gen-ai' ||
@@ -227,7 +238,10 @@ export const executeCodeSnippet = async ({ language = 'python', code = '', timeo
   const execId = `exec_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
   const workDir = path.join(TEMP_EXEC_DIR, execId);
 
-  // 1. SQL Execution
+  // 1. PL/SQL & SQL Execution
+  if (isPlsql || (normLang === 'sql' && hasPlsqlConstructs(code))) {
+    return await executePlsql(code, Math.max(timeoutMs, 10000));
+  }
   if (normLang === 'sql') {
     const sqlRes = await executeSql(code, timeoutMs);
     return { ...sqlRes, detectedLanguage: 'SQL' };
@@ -370,9 +384,18 @@ export const executeMultiFileProject = async ({
     }
 
     const detected = detectLanguageFromFilename(safeEntry, skillSlug);
+    const isPlsqlSkill = normSkill.includes('plsql') || normSkill.includes('pl/sql') || normSkill.includes('pl-sql');
+
+    if (detected === 'plsql' || (detected === 'sql' && isPlsqlSkill)) {
+      const target = files.find((f) => (f.filename || '').replace(/\\/g, '/') === safeEntry);
+      return await executePlsql(target?.content || '', Math.max(timeoutMs, 10000));
+    }
 
     if (detected === 'sql') {
       const target = files.find((f) => (f.filename || '').replace(/\\/g, '/') === safeEntry);
+      if (hasPlsqlConstructs(target?.content || '')) {
+        return await executePlsql(target?.content || '', Math.max(timeoutMs, 10000));
+      }
       const res = await executeSql(target?.content || '', timeoutMs);
       return { ...res, detectedLanguage: 'SQL' };
     }

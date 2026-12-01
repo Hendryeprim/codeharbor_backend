@@ -254,20 +254,35 @@ export const startInteractiveSession = async ({
     }
 
     const detected = detectLanguageFromFilename(safeEntry, skillSlug);
+    const isPlsql = detected === 'plsql' || String(skillSlug || '').toLowerCase().includes('plsql') || String(skillSlug || '').toLowerCase().includes('pl/sql');
+    const isGenAi = String(skillSlug || '').toLowerCase().includes('gen');
     detectedLanguage =
-      detected === 'javascript' ? 'JavaScript' : detected === 'java' ? 'Java' : detected === 'sql' ? 'SQL' : 'Python';
+      detected === 'javascript'
+        ? 'JavaScript'
+        : detected === 'java'
+        ? 'Java'
+        : isPlsql
+        ? 'PL/SQL'
+        : detected === 'sql'
+        ? 'SQL'
+        : isGenAi
+        ? 'Python (Gen AI)'
+        : 'Python';
 
-    if (detected === 'sql') {
+    if (detected === 'sql' || detected === 'plsql') {
       const targetFile = Array.isArray(files)
         ? files.find((f) => (f.filename || f.path || '').replace(/\\/g, '/') === safeEntry)
         : null;
-      const sqlRes = await executeCodeSnippet({ language: 'sql', code: targetFile?.content ?? code });
+      const sqlRes = await executeCodeSnippet({
+        language: isPlsql ? 'plsql' : 'sql',
+        code: targetFile?.content ?? code,
+      });
       return createImmediateSession({
         userId,
         workspaceDir,
         relCwd,
         venv,
-        detectedLanguage: 'SQL',
+        detectedLanguage: sqlRes.detectedLanguage || (isPlsql ? 'PL/SQL' : 'SQL'),
         stdout: sqlRes.stdout,
         stderr: sqlRes.stderr,
         exitCode: sqlRes.exitCode ?? 0,

@@ -58,11 +58,12 @@ const startServer = async () => {
     await prisma.$connect();
     console.log('✓ Successfully connected to PostgreSQL database (coderharbor_db)');
 
-    // Ensure core skill tracks exist (including Gen AI)
+    // Ensure core skill tracks exist (including Gen AI and PL/SQL)
     const coreSkills = [
       { name: 'Python', slug: 'python', description: 'Python programming & problem solving' },
       { name: 'Java', slug: 'java', description: 'Java object-oriented application development' },
       { name: 'SQL', slug: 'sql', description: 'Relational database queries & data management' },
+      { name: 'PL/SQL', slug: 'plsql', description: 'Procedural SQL, stored procedures, cursors, triggers, and packages' },
       { name: 'Data Analysis', slug: 'data-analysis', description: 'Data analytics, reporting, and metrics' },
       { name: 'Software Testing', slug: 'software-testing', description: 'Quality assurance, test cases, and validation' },
       { name: 'Gen AI', slug: 'gen-ai', description: 'Generative AI, LLMs, prompt engineering, RAG, and AI agents' },
