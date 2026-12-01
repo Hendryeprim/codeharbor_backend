@@ -849,6 +849,7 @@ export const startTaskTerminal = async (req, res, next) => {
       code: code || '',
       entryFile: entryFile || 'main.py',
       rawCommand: rawCommand || '',
+      requestHost: req.get('host') || '',
     });
 
     res.status(200).json({

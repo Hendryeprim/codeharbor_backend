@@ -113,7 +113,6 @@ const runIsolatedProcess = ({ command, args = [], cwd, timeoutMs = 8000, input =
       STREAMLIT_SERVER_HEADLESS: 'true',
       STREAMLIT_BROWSER_GATHER_USAGE_STATS: 'false',
       STREAMLIT_LOGGER_LEVEL: 'error',
-      STREAMLIT_LOG_LEVEL: 'error',
     };
 
     let child = null;

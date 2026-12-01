@@ -25,16 +25,20 @@ const buildWorkspacePreviewKey = (userId, taskId) => {
   return `ws_${cleanUser}_${cleanTask}`;
 };
 
-const getCanonicalWorkspacePreviewUrl = (previewKey) => {
+const getCanonicalWorkspacePreviewUrl = (previewKey, requestHost = '') => {
   const subpath = `/api/preview/${previewKey}/`;
   if (process.env.BACKEND_PUBLIC_URL) {
     return `${process.env.BACKEND_PUBLIC_URL.replace(/\/$/, '')}${subpath}`;
+  }
+  const cleanHost = String(requestHost || '').trim();
+  if (cleanHost && !cleanHost.includes('localhost') && !cleanHost.includes('127.0.0.1')) {
+    return `https://${cleanHost}${subpath}`;
   }
   if (process.env.NODE_ENV === 'production') {
     return `https://api.coderharbor.com${subpath}`;
   }
   const port = process.env.PORT || 5050;
-  return `http://localhost:${port}${subpath}`;
+  return `http://${cleanHost || `localhost:${port}`}${subpath}`;
 };
 
 export const stopTaskPreviewServer = (userId, taskId) => {
@@ -157,6 +161,7 @@ export const startInteractiveSession = async ({
   code = '',
   entryFile = 'main.py',
   rawCommand = '',
+  requestHost = '',
 }) => {
   const workspaceDir = getTaskWorkspaceDir(userId, taskId);
   syncWorkspaceFiles(workspaceDir, files);
@@ -483,7 +488,7 @@ export const startInteractiveSession = async ({
       if (session.closed) return;
 
       if (ready) {
-        const previewUrl = getCanonicalWorkspacePreviewUrl(previewKey);
+        const previewUrl = getCanonicalWorkspacePreviewUrl(previewKey, requestHost);
         const expiryTimer = setTimeout(() => {
           stopTaskPreviewServer(userId, taskId);
         }, MAX_PREVIEW_SERVER_MS);

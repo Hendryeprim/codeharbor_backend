@@ -165,7 +165,6 @@ export const buildSafeEnv = (workspaceDir, venvInfo = null) => {
     STREAMLIT_SERVER_HEADLESS: 'true',
     STREAMLIT_BROWSER_GATHER_USAGE_STATS: 'false',
     STREAMLIT_LOGGER_LEVEL: 'error',
-    STREAMLIT_LOG_LEVEL: 'error',
   };
 
   if (venvInfo?.exists && venvInfo.venvDir) {
