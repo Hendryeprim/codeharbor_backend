@@ -11,6 +11,7 @@ import {
   getTaskWorkspaceDir,
   syncWorkspaceFiles,
   createVenv,
+  detectVenv,
   getWorkspaceDependencyStatus,
 } from '../services/pythonEnvService.js';
 
@@ -743,22 +744,31 @@ export const runTaskCode = async (req, res, next) => {
     }
 
     let result;
+    const isGenAiSkill = task.skill.slug === 'gen-ai' || (task.skill.name || '').toLowerCase().includes('gen');
     const targetLang = entryFile
       ? detectLanguageFromFilename(entryFile, task.skill.slug)
       : task.skill.slug;
+    const effectiveLang = isGenAiSkill && targetLang === 'python' ? 'gen-ai' : targetLang;
+
+    // Check if employee has an active venv in their workspace
+    const workspaceDir = getTaskWorkspaceDir(req.user.id, taskId);
+    const venv = detectVenv(workspaceDir);
+    const pythonBin = venv.exists && venv.pythonPath ? venv.pythonPath : null;
 
     if (Array.isArray(projectFiles) && projectFiles.length > 0) {
       result = await executeMultiFileProject({
-        skillSlug: targetLang,
+        skillSlug: effectiveLang,
         files: projectFiles,
         entryFile: entryFile || 'main.py',
-        timeoutMs: 12000,
+        timeoutMs: isGenAiSkill ? 25000 : 12000,
+        pythonBin,
       });
     } else {
       result = await executeCodeSnippet({
-        language: targetLang,
+        language: effectiveLang,
         code: code || '',
-        timeoutMs: 10000,
+        timeoutMs: isGenAiSkill ? 25000 : 10000,
+        pythonBin,
       });
     }
 
@@ -1489,26 +1499,50 @@ export const runAdminSubmissionCode = async (req, res, next) => {
 
     const sub = await prisma.skillTaskSubmission.findUnique({
       where: { id: submissionId },
-      include: { task: { include: { skill: true } } },
+      include: {
+        task: { include: { skill: true } },
+        employeeProfile: { select: { userId: true } },
+      },
     });
 
     if (!sub) {
       return res.status(404).json({ success: false, message: 'Submission not found.' });
     }
 
+    const isGenAiSkill = sub.task.skill.slug === 'gen-ai' || (sub.task.skill.name || '').toLowerCase().includes('gen');
+    let pythonBin = null;
+    if (sub.employeeProfile?.userId) {
+      const workspaceDir = getTaskWorkspaceDir(sub.employeeProfile.userId, sub.taskId);
+      const venv = detectVenv(workspaceDir);
+      if (venv.exists && venv.pythonPath) {
+        pythonBin = venv.pythonPath;
+      }
+    }
+
     let result;
     if (Array.isArray(sub.projectFiles) && sub.projectFiles.length > 0) {
+      const preferredNames = ['main.py', 'app.py', 'agent.py', 'index.py', 'solution.py', 'Main.java', 'main.sql'];
+      const picked =
+        preferredNames
+          .map((n) => sub.projectFiles.find((f) => (f.filename || f.path || '').toLowerCase() === n.toLowerCase()))
+          .find(Boolean) ||
+        sub.projectFiles.find((f) => /\.(py|java|sql|js)$/i.test(f.filename || f.path || '')) ||
+        sub.projectFiles[0];
+      const entryFile = picked?.filename || picked?.path || 'main.py';
+
       result = await executeMultiFileProject({
         skillSlug: sub.task.skill.slug,
         files: sub.projectFiles,
-        entryFile: 'main.py',
-        timeoutMs: 12000,
+        entryFile,
+        timeoutMs: isGenAiSkill ? 25000 : 12000,
+        pythonBin,
       });
     } else {
       result = await executeCodeSnippet({
         language: sub.task.skill.slug,
         code: sub.submittedCode || '',
-        timeoutMs: 10000,
+        timeoutMs: isGenAiSkill ? 25000 : 10000,
+        pythonBin,
       });
     }
 

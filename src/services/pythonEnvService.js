@@ -159,6 +159,8 @@ export const buildSafeEnv = (workspaceDir, venvInfo = null) => {
     USERPROFILE: workspaceDir,
     PYTHONUNBUFFERED: '1',
     PYTHONDONTWRITEBYTECODE: '1',
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONUTF8: '1',
     PIP_DISABLE_PIP_VERSION_CHECK: '1',
   };
 

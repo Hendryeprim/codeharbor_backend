@@ -107,6 +107,8 @@ const runIsolatedProcess = ({ command, args = [], cwd, timeoutMs = 8000, input =
       USERPROFILE: cwd,
       PYTHONUNBUFFERED: '1',
       PYTHONDONTWRITEBYTECODE: '1',
+      PYTHONIOENCODING: 'utf-8',
+      PYTHONUTF8: '1',
     };
 
     let child = null;
@@ -215,8 +217,13 @@ export const detectLanguageFromFilename = (filename = '', fallback = 'python') =
 /**
  * Main Code Execution API for Employee and Admin Runners
  */
-export const executeCodeSnippet = async ({ language = 'python', code = '', timeoutMs = 8000 }) => {
+export const executeCodeSnippet = async ({ language = 'python', code = '', timeoutMs = 8000, pythonBin = null }) => {
   const normLang = (language || '').toLowerCase().trim();
+  const isGenAi =
+    normLang === 'gen ai' ||
+    normLang === 'gen-ai' ||
+    normLang === 'generative ai' ||
+    normLang === 'ai';
   const execId = `exec_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
   const workDir = path.join(TEMP_EXEC_DIR, execId);
 
@@ -236,25 +243,22 @@ export const executeCodeSnippet = async ({ language = 'python', code = '', timeo
       normLang === 'data-analysis' ||
       normLang === 'software testing' ||
       normLang === 'software-testing' ||
-      normLang === 'gen ai' ||
-      normLang === 'gen-ai' ||
-      normLang === 'generative ai' ||
-      normLang === 'ai' ||
+      isGenAi ||
       normLang === 'py'
     ) {
       const scriptPath = path.join(workDir, 'solution.py');
       fs.writeFileSync(scriptPath, code, 'utf8');
-      const pyCmd = await getPythonCommand();
+      const pyCmd = pythonBin ? `"${pythonBin}"` : await getPythonCommand();
 
       const result = await runIsolatedProcess({
-        command: `${pyCmd} solution.py`,
+        command: `${pyCmd} -u solution.py`,
         cwd: workDir,
-        timeoutMs,
+        timeoutMs: isGenAi ? Math.max(timeoutMs, 25000) : timeoutMs,
       });
 
       return {
         ...result,
-        detectedLanguage: 'Python',
+        detectedLanguage: isGenAi ? 'Python (Gen AI)' : 'Python',
         stdout: result.stdout || (result.success ? 'Program executed successfully with no output.' : ''),
       };
     }
@@ -313,8 +317,9 @@ export const executeCodeSnippet = async ({ language = 'python', code = '', timeo
     // Default: try python
     const scriptPath = path.join(workDir, 'solution.py');
     fs.writeFileSync(scriptPath, code, 'utf8');
+    const pyCmd = pythonBin ? `"${pythonBin}"` : await getPythonCommand();
     return await runIsolatedProcess({
-      command: 'python solution.py',
+      command: `${pyCmd} -u solution.py`,
       cwd: workDir,
       timeoutMs,
     });
@@ -334,7 +339,10 @@ export const executeMultiFileProject = async ({
   files = [],
   entryFile = 'main.py',
   timeoutMs = 12000,
+  pythonBin = null,
 }) => {
+  const normSkill = (skillSlug || '').toLowerCase().trim();
+  const isGenAi = normSkill.includes('gen') || normSkill === 'ai' || normSkill.includes('generative');
   const execId = `proj_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
   const workDir = path.join(TEMP_EXEC_DIR, execId);
   fs.mkdirSync(workDir, { recursive: true });
@@ -405,15 +413,15 @@ export const executeMultiFileProject = async ({
     }
 
     // Default: Python
-    const pyCmd = await getPythonCommand();
+    const pyCmd = pythonBin ? `"${pythonBin}"` : await getPythonCommand();
     const runRes = await runIsolatedProcess({
-      command: `${pyCmd} "${safeEntry}"`,
+      command: `${pyCmd} -u "${safeEntry}"`,
       cwd: workDir,
-      timeoutMs,
+      timeoutMs: isGenAi ? Math.max(timeoutMs, 25000) : timeoutMs,
     });
     return {
       ...runRes,
-      detectedLanguage: 'Python',
+      detectedLanguage: isGenAi ? 'Python (Gen AI)' : 'Python',
       stdout: runRes.stdout || (runRes.success ? 'Program executed successfully with no output.' : ''),
     };
   } finally {
