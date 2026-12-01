@@ -181,6 +181,7 @@ export const startInteractiveSession = async ({
 
   let venv = detectVenv(workspaceDir);
   const trimmedCmd = String(rawCommand || '').trim();
+  const workspaceDbPath = path.join(workspaceDir, '.workspace_db.sqlite');
 
   // 1. Handle built-in directory navigation & workspace-safe commands
   if (trimmedCmd) {
@@ -248,6 +249,43 @@ export const startInteractiveSession = async ({
   if (trimmedCmd) {
     const lower = trimmedCmd.toLowerCase();
     isEnvMutation = /\b(pip|pip3|venv|virtualenv|requirements\.txt)\b/.test(lower);
+
+    const isInteractiveSql =
+      /^(?:SELECT|WITH|PRAGMA|EXPLAIN|SHOW\s+TABLES|DESC(?:RIBE)?|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|DECLARE|BEGIN|\.tables)\b/i.test(
+        trimmedCmd
+      );
+
+    if (isInteractiveSql) {
+      let sqlToRun = trimmedCmd;
+      const cleanTrimmed = trimmedCmd.replace(/;\s*$/, '').trim();
+      if (/^(?:SHOW\s+TABLES|\.tables)$/i.test(cleanTrimmed)) {
+        sqlToRun = "SELECT name AS table_name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY rowid;";
+      } else if (/^DESC(?:RIBE)?\s+([A-Za-z_][A-Za-z0-9_]*)$/i.test(cleanTrimmed)) {
+        const tbl = cleanTrimmed.replace(/^DESC(?:RIBE)?\s+/i, '').trim();
+        sqlToRun = `PRAGMA table_info("${tbl}");`;
+      }
+      const isPlsqlCtx =
+        String(skillSlug || '').toLowerCase().includes('pl') ||
+        /^(?:DECLARE|BEGIN)\b/i.test(cleanTrimmed);
+      const sqlRes = await executeCodeSnippet({
+        language: isPlsqlCtx ? 'plsql' : 'sql',
+        code: sqlToRun,
+        dbPath: workspaceDbPath,
+        resetDb: false,
+        autoPreviewTables: false,
+      });
+      return createImmediateSession({
+        userId,
+        workspaceDir,
+        relCwd,
+        venv,
+        detectedLanguage: sqlRes.detectedLanguage || (isPlsqlCtx ? 'PL/SQL' : 'SQL'),
+        stdout: sqlRes.stdout,
+        stderr: sqlRes.stderr,
+        exitCode: sqlRes.exitCode ?? 0,
+        executionTimeMs: sqlRes.executionTimeMs ?? 0,
+      });
+    }
 
     const stCmdMatch = trimmedCmd.match(/^(?:(?:python|python3|py)\s+-m\s+)?streamlit\s+run\s+([^\s]+)(?:\s+.*)?$/i);
     if (stCmdMatch) {
@@ -344,6 +382,9 @@ export const startInteractiveSession = async ({
       const sqlRes = await executeCodeSnippet({
         language: isPlsql ? 'plsql' : 'sql',
         code: targetFile?.content ?? code,
+        dbPath: workspaceDbPath,
+        resetDb: true,
+        autoPreviewTables: true,
       });
       return createImmediateSession({
         userId,

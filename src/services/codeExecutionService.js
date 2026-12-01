@@ -102,7 +102,7 @@ const formatSqlRowsTable = (stmt, results) => {
   return `Query: ${stmt}\n(0 rows returned)\n`;
 };
 
-const executeSqlViaPython = async (statements, timeoutMs = 8000) => {
+const executeSqlViaPython = async (statements, timeoutMs = 8000, { dbPath = ':memory:', autoPreviewTables = true } = {}) => {
   const startTime = Date.now();
   const pyCmd = await getPythonCommand();
   const execId = `sql_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
@@ -112,36 +112,51 @@ const executeSqlViaPython = async (statements, timeoutMs = 8000) => {
   try {
     const runnerPath = path.join(workDir, '_run_sql.py');
     const payloadPath = path.join(workDir, '_stmts.json');
-    fs.writeFileSync(payloadPath, JSON.stringify(statements), 'utf8');
+    fs.writeFileSync(payloadPath, JSON.stringify({ statements, dbPath, autoPreviewTables }), 'utf8');
     fs.writeFileSync(
       runnerPath,
       [
         'import json, re, sqlite3, sys',
-        'conn = sqlite3.connect(":memory:")',
-        'conn.row_factory = sqlite3.Row',
         'with open("_stmts.json", "r", encoding="utf-8") as f:',
-        '    stmts = json.load(f)',
+        '    cfg = json.load(f)',
+        'stmts = cfg["statements"]',
+        'db_path = cfg.get("dbPath") or ":memory:"',
+        'auto_preview = bool(cfg.get("autoPreviewTables", True))',
+        'conn = sqlite3.connect(db_path)',
+        'conn.row_factory = sqlite3.Row',
         'outputs = []',
+        'had_select = False',
+        'def fmt_table(title, rows):',
+        '    if not rows:',
+        '        return f"{title}\\n(0 rows)\\n"',
+        '    headers = list(rows[0].keys())',
+        '    hline = " | ".join(headers)',
+        '    sline = "-+-".join("-" * max(len(h), 6) for h in headers)',
+        '    rlines = [" | ".join("NULL" if r[h] is None else str(r[h]) for h in headers) for r in rows]',
+        '    return f"{title}\\n{hline}\\n{sline}\\n" + "\\n".join(rlines) + f"\\n({len(rows)} rows returned)\\n"',
         'try:',
         '    for stmt in stmts:',
         '        if re.match(r"^\\s*(CREATE\\s+DATABASE|DROP\\s+DATABASE|USE\\s+)", stmt, re.I):',
-        '            outputs.append(f"Statement acknowledged (in-memory DB): {stmt[:60]}")',
+        '            outputs.append(f"Statement acknowledged: {stmt[:60]}")',
         '            continue',
         '        if re.match(r"^\\s*(SELECT|PRAGMA|EXPLAIN|WITH)\\b", stmt, re.I):',
+        '            had_select = True',
         '            cur = conn.execute(stmt)',
         '            rows = [dict(r) for r in cur.fetchall()]',
-        '            if rows:',
-        '                headers = list(rows[0].keys())',
-        '                hline = " | ".join(headers)',
-        '                sline = "-+-".join("-" * max(len(h), 6) for h in headers)',
-        '                rlines = [" | ".join("NULL" if r[h] is None else str(r[h]) for h in headers) for r in rows]',
-        '                outputs.append(f"Query: {stmt}\\n{hline}\\n{sline}\\n" + "\\n".join(rlines) + f"\\n({len(rows)} rows returned)\\n")',
-        '            else:',
-        '                outputs.append(f"Query: {stmt}\\n(0 rows returned)\\n")',
+        '            outputs.append(fmt_table(f"Query: {stmt}", rows))',
         '        else:',
         '            conn.executescript(stmt + ";")',
         '            short = stmt[:60] + ("..." if len(stmt) > 60 else "")',
         '            outputs.append(f"Statement executed successfully: {short}")',
+        '    if auto_preview and not had_select:',
+        '        tbls = [r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type=\'table\' AND name NOT LIKE \'sqlite_%\' ORDER BY rowid").fetchall()]',
+        '        if tbls:',
+        '            outputs.append("\\n=== Database Tables Preview ===")',
+        '            for t in tbls:',
+        '                cnt = conn.execute(f\'SELECT COUNT(*) AS c FROM "{t}"\').fetchone()["c"]',
+        '                rows = [dict(r) for r in conn.execute(f\'SELECT * FROM "{t}" LIMIT 10\').fetchall()]',
+        '                outputs.append(fmt_table(f"Table: {t} (total {cnt} rows)", rows))',
+        '            outputs.append(f"Tip: Type SQL queries below to inspect data, e.g. SELECT * FROM {tbls[0]}; or SHOW TABLES;")',
         '    print("\\n".join(outputs))',
         'except Exception as e:',
         '    sys.stderr.write(f"SQL Execution Error: {e}\\n")',
@@ -183,11 +198,17 @@ const executeSqlViaPython = async (statements, timeoutMs = 8000) => {
 /**
  * Execute SQL code using Node's built-in SQLite (Node 22+) or Python sqlite3 fallback (Node 20)
  */
-const executeSql = async (sqlCode, timeoutMs = 8000) => {
+const executeSql = async (sqlCode, timeoutMs = 8000, { dbPath = ':memory:', resetDb = false, autoPreviewTables = true } = {}) => {
   const startTime = Date.now();
   try {
     const rawStatements = splitSqlStatements(sqlCode);
     const statements = rawStatements.map(normalizeSqlStmt).filter(Boolean);
+
+    if (resetDb && dbPath && dbPath !== ':memory:') {
+      try {
+        if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
+      } catch {}
+    }
 
     if (statements.length === 0) {
       const elapsed = Date.now() - startTime;
@@ -207,20 +228,39 @@ const executeSql = async (sqlCode, timeoutMs = 8000) => {
     } catch (e) {}
 
     if (DatabaseSync) {
-      const db = new DatabaseSync(':memory:');
+      const db = new DatabaseSync(dbPath || ':memory:');
       const outputs = [];
+      let hadSelect = false;
       for (const stmt of statements) {
         if (/^\s*(?:CREATE\s+DATABASE|DROP\s+DATABASE|USE\s+)/i.test(stmt)) {
-          outputs.push(`Statement acknowledged (in-memory DB): ${stmt.slice(0, 60)}`);
+          outputs.push(`Statement acknowledged: ${stmt.slice(0, 60)}`);
           continue;
         }
         if (/^\s*(SELECT|PRAGMA|EXPLAIN|WITH)\b/i.test(stmt)) {
+          hadSelect = true;
           const query = db.prepare(stmt);
           const results = query.all();
           outputs.push(formatSqlRowsTable(stmt, results));
         } else {
           db.exec(stmt);
           outputs.push(`Statement executed successfully: ${stmt.slice(0, 60)}${stmt.length > 60 ? '...' : ''}`);
+        }
+      }
+
+      if (autoPreviewTables && !hadSelect) {
+        const tbls = db
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY rowid")
+          .all()
+          .map((r) => r.name);
+        if (tbls.length > 0) {
+          outputs.push('\n=== Database Tables Preview ===');
+          for (const t of tbls) {
+            const safeT = `"${String(t).replace(/"/g, '""')}"`;
+            const cntRow = db.prepare(`SELECT COUNT(*) AS c FROM ${safeT}`).get();
+            const rows = db.prepare(`SELECT * FROM ${safeT} LIMIT 10`).all();
+            outputs.push(formatSqlRowsTable(`Table: ${t} (total ${cntRow?.c ?? rows.length} rows)`, rows));
+          }
+          outputs.push(`Tip: Type SQL queries below to inspect data, e.g. SELECT * FROM ${tbls[0]}; or SHOW TABLES;`);
         }
       }
 
@@ -236,7 +276,7 @@ const executeSql = async (sqlCode, timeoutMs = 8000) => {
     }
 
     // Fallback for Node < 22 (e.g. Node v20.15.1 on aaPanel): Python built-in sqlite3
-    return await executeSqlViaPython(statements, timeoutMs);
+    return await executeSqlViaPython(statements, timeoutMs, { dbPath, autoPreviewTables });
   } catch (err) {
     const elapsed = Date.now() - startTime;
     return {
@@ -402,7 +442,15 @@ const hasPlsqlConstructs = (code = '') =>
 /**
  * Main Code Execution API for Employee and Admin Runners
  */
-export const executeCodeSnippet = async ({ language = 'python', code = '', timeoutMs = 8000, pythonBin = null }) => {
+export const executeCodeSnippet = async ({
+  language = 'python',
+  code = '',
+  timeoutMs = 8000,
+  pythonBin = null,
+  dbPath = ':memory:',
+  resetDb = false,
+  autoPreviewTables = true,
+}) => {
   const normLang = (language || '').toLowerCase().trim();
   const isPlsql = normLang === 'plsql' || normLang === 'pl/sql' || normLang === 'pl-sql';
   const isGenAi =
@@ -415,10 +463,10 @@ export const executeCodeSnippet = async ({ language = 'python', code = '', timeo
 
   // 1. PL/SQL & SQL Execution
   if (isPlsql || (normLang === 'sql' && hasPlsqlConstructs(code))) {
-    return await executePlsql(code, Math.max(timeoutMs, 10000));
+    return await executePlsql(code, Math.max(timeoutMs, 10000), { dbPath, resetDb });
   }
   if (normLang === 'sql') {
-    const sqlRes = await executeSql(code, timeoutMs);
+    const sqlRes = await executeSql(code, timeoutMs, { dbPath, resetDb, autoPreviewTables });
     return { ...sqlRes, detectedLanguage: 'SQL' };
   }
 

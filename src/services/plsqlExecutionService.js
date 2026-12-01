@@ -1,16 +1,23 @@
+import fs from 'fs';
 import os from 'os';
 import { spawn } from 'child_process';
 import { getSystemPythonCommand } from './pythonEnvService.js';
 
 /**
- * Create an in-memory SQLite DB adapter supporting Node 22+ (node:sqlite)
+ * Create an in-memory or file-backed SQLite DB adapter supporting Node 22+ (node:sqlite)
  * and Node 20 (via persistent Python 3 sqlite3 standard library worker).
  */
-export const createInMemorySqlDb = async (forcePython = false) => {
+export const createInMemorySqlDb = async (forcePython = false, { dbPath = ':memory:', resetDb = false } = {}) => {
+  if (resetDb && dbPath && dbPath !== ':memory:') {
+    try {
+      if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
+    } catch {}
+  }
+
   if (!forcePython) {
     try {
       const { DatabaseSync } = await import('node:sqlite');
-      const db = new DatabaseSync(':memory:');
+      const db = new DatabaseSync(dbPath || ':memory:');
       return {
         all: async (sql) => db.prepare(sql).all(),
         run: async (sql) => {
@@ -28,9 +35,10 @@ export const createInMemorySqlDb = async (forcePython = false) => {
   }
 
   const pyCmd = (await getSystemPythonCommand()) || 'python3';
+  const targetDbPath = dbPath || ':memory:';
   const pyScript = [
     'import json, sqlite3, sys',
-    'conn = sqlite3.connect(":memory:")',
+    `conn = sqlite3.connect(${JSON.stringify(targetDbPath)})`,
     'conn.row_factory = sqlite3.Row',
     'for line in sys.stdin:',
     '    line = line.strip()',
@@ -1169,11 +1177,11 @@ const registerRoutine = (routineText, ctx) => {
 /**
  * Execute PL/SQL + SQL script in an isolated in-memory database
  */
-export const executePlsql = async (code = '', timeoutMs = 10000, { forcePython = false } = {}) => {
+export const executePlsql = async (code = '', timeoutMs = 10000, { forcePython = false, dbPath = ':memory:', resetDb = false } = {}) => {
   const startTime = Date.now();
   let db = null;
   try {
-    db = await createInMemorySqlDb(forcePython);
+    db = await createInMemorySqlDb(forcePython, { dbPath, resetDb });
     // Provide Oracle DUAL table automatically
     await db.exec("CREATE TABLE IF NOT EXISTS DUAL (DUMMY TEXT); INSERT INTO DUAL VALUES ('X');");
 
