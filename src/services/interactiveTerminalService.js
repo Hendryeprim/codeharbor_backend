@@ -58,9 +58,13 @@ export const stopTaskPreviewServer = (userId, taskId) => {
 const isStreamlitFileContent = (absPath, fallbackContent = '') => {
   try {
     const content = fs.existsSync(absPath) ? fs.readFileSync(absPath, 'utf8') : String(fallbackContent || '');
-    return /\bimport\s+streamlit\b|\bfrom\s+streamlit\b/i.test(content);
+    return /\bimport\s+streamlit\b|\bfrom\s+streamlit\b|\bst\.(?:title|header|subheader|write|dataframe|info|markdown|chat_input|chat_message|sidebar|button|selectbox|text_input)\s*\(/i.test(
+      content
+    );
   } catch {
-    return /\bimport\s+streamlit\b|\bfrom\s+streamlit\b/i.test(String(fallbackContent || ''));
+    return /\bimport\s+streamlit\b|\bfrom\s+streamlit\b|\bst\.(?:title|header|subheader|write|dataframe|info|markdown|chat_input|chat_message|sidebar|button|selectbox|text_input)\s*\(/i.test(
+      String(fallbackContent || '')
+    );
   }
 };
 
@@ -394,7 +398,10 @@ export const startInteractiveSession = async ({
     const previewPort = await getAvailablePort(42000, 48999);
     const pyBin = venv.exists && venv.pythonPath ? `"${venv.pythonPath}"` : (await getSystemPythonCommand()) || 'python3';
     const safeEnv = buildSafeEnv(workspaceDir, venv);
-    const stCmd = `${pyBin} -m streamlit run "${streamlitTarget}" --server.port ${previewPort} --server.address 127.0.0.1 --server.headless true --server.enableCORS false --server.enableXsrfProtection false --server.baseUrlPath "/api/preview/${previewKey}" --browser.gatherUsageStats false`;
+    const stTargetAbs = fs.existsSync(path.resolve(absCwd, streamlitTarget))
+      ? path.resolve(absCwd, streamlitTarget)
+      : path.resolve(workspaceDir, streamlitTarget);
+    const stCmd = `${pyBin} -m streamlit run "${stTargetAbs}" --server.port ${previewPort} --server.address 127.0.0.1 --server.headless true --server.enableCORS false --server.enableXsrfProtection false --server.baseUrlPath "/api/preview/${previewKey}" --browser.gatherUsageStats false --logger.level error`;
 
     const sessionId = `term_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
     const child = spawn(stCmd, [], {

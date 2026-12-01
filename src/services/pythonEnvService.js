@@ -164,6 +164,7 @@ export const buildSafeEnv = (workspaceDir, venvInfo = null) => {
     PIP_DISABLE_PIP_VERSION_CHECK: '1',
     STREAMLIT_SERVER_HEADLESS: 'true',
     STREAMLIT_BROWSER_GATHER_USAGE_STATS: 'false',
+    STREAMLIT_LOGGER_LEVEL: 'error',
     STREAMLIT_LOG_LEVEL: 'error',
   };
 
