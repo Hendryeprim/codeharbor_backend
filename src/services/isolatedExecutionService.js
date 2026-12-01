@@ -5,6 +5,12 @@ import { spawn } from 'child_process';
 import AdmZip from 'adm-zip';
 import prisma from '../database/prisma.js';
 import { executePlsql } from './plsqlExecutionService.js';
+import { getSystemPythonCommand } from './pythonEnvService.js';
+import {
+  executeExcelOrCsv,
+  executeJupyterNotebook,
+  inspectPowerBiFile,
+} from './dataAnalystExecutionService.js';
 
 const SANDBOX_BASE_DIR = path.join(os.tmpdir(), 'coderharbor_sandboxes');
 
@@ -45,6 +51,9 @@ const getIsolatedEnv = () => {
   }
   env.PYTHONUNBUFFERED = '1';
   env.PYTHONDONTWRITEBYTECODE = '1';
+  env.PYTHONIOENCODING = 'utf-8';
+  env.PYTHONUTF8 = '1';
+  env.MPLBACKEND = 'Agg';
   env.NODE_ENV = 'sandbox';
   return env;
 };
@@ -171,12 +180,21 @@ export const analyzeProjectStructure = (projectDir) => {
     }
   }
 
-  // Data Analyst checks
-  const dataExts = normalized.filter((f) => f.endsWith('.csv') || f.endsWith('.xlsx') || f.endsWith('.ipynb'));
+  // Data Analyst checks (Excel, CSV, Jupyter, Power BI)
+  const dataExts = normalized.filter((f) =>
+    /\.(csv|xlsx|xlsm|xls|xlsb|ipynb|pbix|pbit|dax|pq)$/i.test(f)
+  );
   if (dataExts.length > 0) {
     analysis.hasDataFiles = true;
     analysis.dataFiles = dataExts;
-    if (analysis.primaryTechnology === 'Python' || analysis.primaryTechnology === 'Unknown') {
+    if (analysis.primaryTechnology === 'Unknown') {
+      analysis.primaryTechnology = 'Data Analysis';
+    }
+    if (
+      analysis.primaryTechnology === 'Python' ||
+      analysis.primaryTechnology === 'Data Analysis' ||
+      analysis.primaryTechnology === 'Unknown'
+    ) {
       analysis.detectedType = 'Data Analysis Project';
     }
   }
@@ -384,82 +402,77 @@ print(json.dumps(results))
 };
 
 /**
- * Execute Data Analyst project in isolated sandbox
+ * Execute Data Analyst project in isolated sandbox (CSV, Excel, Jupyter, Power BI)
  */
 const executeIsolatedDataAnalysis = async (sandboxDir, dataFiles, logBuffer) => {
   logBuffer.push(`${getTimestamp()} Initializing Data Analyst execution sandbox...`);
-  const runnerScript = path.join(sandboxDir, '_data_analyzer.py');
+  const pythonBin = (await getSystemPythonCommand()) || 'python3';
+  const report = {
+    datasets: [],
+    total_rows: 0,
+    missing_values_detected: 0,
+    analysis_status: 'SUCCESS',
+  };
 
-  const pyCode = `
-import sys
-import json
-import os
-import csv
+  logBuffer.push(`${getTimestamp()} Analyzing Data Analyst artifacts: ${dataFiles.join(', ')}...`);
 
-data_files = json.loads(sys.argv[1])
-base_dir = os.path.dirname(os.path.abspath(__file__))
+  for (const relFile of dataFiles.slice(0, 12)) {
+    const fullPath = path.join(sandboxDir, relFile);
+    if (!fs.existsSync(fullPath)) continue;
+    const lower = relFile.toLowerCase();
 
-summary = {
-    "datasets": [],
-    "total_rows": 0,
-    "missing_values_detected": 0,
-    "columns_summary": {},
-    "analysis_status": "SUCCESS"
-}
-
-for dfile in data_files:
-    full_path = os.path.join(base_dir, dfile)
-    if not os.path.exists(full_path):
-        continue
-    file_info = {"file": dfile, "rows": 0, "columns": []}
-    if dfile.endswith(".csv"):
-        try:
-            with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
-                reader = csv.reader(f)
-                headers = next(reader, None)
-                if headers:
-                    file_info["columns"] = headers
-                    for row in reader:
-                        file_info["rows"] += 1
-                        for cell in row:
-                            if not cell or cell.strip() == "":
-                                summary["missing_values_detected"] += 1
-            summary["total_rows"] += file_info["rows"]
-            summary["datasets"].append(file_info)
-        except Exception as e:
-            file_info["error"] = str(e)
-            summary["datasets"].append(file_info)
-
-print(json.dumps(summary))
-`;
-
-  fs.writeFileSync(runnerScript, pyCode, 'utf8');
-
-  logBuffer.push(`${getTimestamp()} Analyzing dataset files: ${dataFiles.join(', ')}...`);
-  const cmdRes = await runCommandInSandbox({
-    command: 'python',
-    args: ['_data_analyzer.py', JSON.stringify(dataFiles)],
-    cwd: sandboxDir,
-    timeout: 10000,
-  });
-
-  let report = { datasets: [], total_rows: 0, missing_values_detected: 0, analysis_status: 'SUCCESS' };
-  try {
-    const jsonMatch = cmdRes.stdout.trim().match(/\{[\s\S]*\}$/);
-    if (jsonMatch) {
-      report = JSON.parse(jsonMatch[0]);
+    if (/\.(xlsx|xlsm|xls|xlsb|csv)$/i.test(lower)) {
+      const res = await executeExcelOrCsv({
+        filePath: fullPath,
+        filename: relFile,
+        cwd: sandboxDir,
+        pythonBin,
+        timeoutMs: 12000,
+      });
+      const rowsMatch = (res.stdout || '').match(/Rows:\s*(\d+)/i);
+      const nullMatches = [...(res.stdout || '').matchAll(/null=(\d+)/gi)];
+      const rowCount = rowsMatch ? Number(rowsMatch[1]) : 0;
+      const nullCount = nullMatches.reduce((acc, m) => acc + Number(m[1] || 0), 0);
+      report.total_rows += rowCount;
+      report.missing_values_detected += nullCount;
+      report.datasets.push({ file: relFile, type: lower.endsWith('.csv') ? 'CSV' : 'Excel', rows: rowCount, exitCode: res.exitCode });
+      if (res.stdout) logBuffer.push(res.stdout.slice(0, 2000));
+      if (res.exitCode !== 0 && res.stderr) {
+        report.analysis_status = 'WARNING';
+        logBuffer.push(res.stderr.slice(0, 600));
+      }
+    } else if (lower.endsWith('.ipynb')) {
+      const res = await executeJupyterNotebook({
+        filePath: fullPath,
+        filename: relFile,
+        cwd: sandboxDir,
+        pythonBin,
+        timeoutMs: 15000,
+      });
+      report.datasets.push({ file: relFile, type: 'Jupyter Notebook', rows: 0, exitCode: res.exitCode });
+      if (res.stdout) logBuffer.push(res.stdout.slice(0, 2000));
+      if (res.exitCode !== 0 && res.stderr) {
+        report.analysis_status = 'WARNING';
+        logBuffer.push(res.stderr.slice(0, 600));
+      }
+    } else if (/\.(pbix|pbit|dax|pq)$/i.test(lower)) {
+      const res = await inspectPowerBiFile({
+        filePath: fullPath,
+        filename: relFile,
+        cwd: sandboxDir,
+        pythonBin,
+        timeoutMs: 12000,
+      });
+      report.datasets.push({ file: relFile, type: 'Power BI', rows: 0, exitCode: res.exitCode });
+      if (res.stdout) logBuffer.push(res.stdout.slice(0, 2000));
+      if (res.exitCode !== 0 && res.stderr) {
+        report.analysis_status = 'WARNING';
+        logBuffer.push(res.stderr.slice(0, 600));
+      }
     }
-  } catch (e) {
-    report.analysis_status = 'WARNING';
   }
 
-  logBuffer.push(`${getTimestamp()} Dataset processed: ${report.datasets.length} dataset(s), ${report.total_rows} total row(s)`);
-  logBuffer.push(`${getTimestamp()} Missing value inspection: ${report.missing_values_detected} blank/null cells detected`);
-
-  try {
-    if (fs.existsSync(runnerScript)) fs.unlinkSync(runnerScript);
-  } catch (e) {}
-
+  logBuffer.push(`${getTimestamp()} Processed ${report.datasets.length} Data Analyst file(s), ${report.total_rows} row(s), ${report.missing_values_detected} null cell(s)`);
   return report;
 };
 

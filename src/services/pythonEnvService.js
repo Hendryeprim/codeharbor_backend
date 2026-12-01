@@ -50,7 +50,9 @@ export const syncWorkspaceFiles = (workspaceDir, files = []) => {
     if (!resolved.startsWith(path.resolve(workspaceDir))) continue;
 
     fs.mkdirSync(path.dirname(resolved), { recursive: true });
-    if (typeof f.content === 'string') {
+    if (f.isBinary && typeof f.contentBase64 === 'string') {
+      fs.writeFileSync(resolved, Buffer.from(f.contentBase64, 'base64'));
+    } else if (typeof f.content === 'string') {
       fs.writeFileSync(resolved, f.content, 'utf8');
     }
   }
@@ -161,6 +163,7 @@ export const buildSafeEnv = (workspaceDir, venvInfo = null) => {
     PYTHONDONTWRITEBYTECODE: '1',
     PYTHONIOENCODING: 'utf-8',
     PYTHONUTF8: '1',
+    MPLBACKEND: 'Agg',
     PIP_DISABLE_PIP_VERSION_CHECK: '1',
     STREAMLIT_SERVER_HEADLESS: 'true',
     STREAMLIT_BROWSER_GATHER_USAGE_STATS: 'false',

@@ -8,6 +8,11 @@ import prisma from '../database/prisma.js';
 import { PREVIEWS_DIR } from './previewService.js';
 import { getSystemPythonCommand, detectVenv } from './pythonEnvService.js';
 import { executePlsql } from './plsqlExecutionService.js';
+import {
+  executeExcelOrCsv,
+  executeJupyterNotebook,
+  inspectPowerBiFile,
+} from './dataAnalystExecutionService.js';
 
 const execAsync = promisify(exec);
 
@@ -56,6 +61,7 @@ const runCommandInDir = ({ command, cwd, timeout = 30000, maxBuffer = 4 * 1024 *
       PYTHONDONTWRITEBYTECODE: '1',
       PYTHONIOENCODING: 'utf-8',
       PYTHONUTF8: '1',
+      MPLBACKEND: 'Agg',
       NODE_ENV: 'development',
     };
 
@@ -789,6 +795,8 @@ export const generateManagedProjectPreview = async (options = {}) => {
       const hasPython = files.some((f) => f.endsWith('.py'));
       const hasJava = files.some((f) => f.endsWith('.java') || f.endsWith('pom.xml'));
       const hasSql = files.some((f) => /\.(sql|pls|plsql)$/i.test(f));
+      const dataAnalystFiles = files.filter((f) => /\.(xlsx|xlsm|xls|xlsb|csv|ipynb|pbix|pbit|dax|pq)$/i.test(f));
+      const hasDataAnalyst = dataAnalystFiles.length > 0;
       const isGenAi = detectGenAiProject({ project, targetDir, files });
 
       // CASE A: Direct Static Web Application (e.g. love-site, web templates)
@@ -1042,10 +1050,26 @@ export const generateManagedProjectPreview = async (options = {}) => {
           .join('\n\n');
 
         const plsqlRes = await executePlsql(combinedScript, 12000);
-        const consoleOutput =
+        let consoleOutput =
           plsqlRes.stdout ||
           plsqlRes.stderr ||
           `[Database Query Output]\nVerified ${sqlFiles.length} script(s):\n${sqlFiles.map((s) => ' - ' + s).join('\n')}`;
+
+        if (hasDataAnalyst) {
+          const sysPy = (await getSystemPythonCommand()) || 'python3';
+          const existingVenv = detectVenv(targetDir);
+          const pyBin = existingVenv.exists && existingVenv.pythonPath ? existingVenv.pythonPath : sysPy;
+          for (const rel of dataAnalystFiles.slice(0, 4)) {
+            const full = path.join(targetDir, rel);
+            const lower = rel.toLowerCase();
+            const daRes = /\.(xlsx|xlsm|xls|xlsb|csv)$/i.test(lower)
+              ? await executeExcelOrCsv({ filePath: full, filename: rel, cwd: targetDir, pythonBin: pyBin })
+              : lower.endsWith('.ipynb')
+              ? await executeJupyterNotebook({ filePath: full, filename: rel, cwd: targetDir, pythonBin: pyBin })
+              : await inspectPowerBiFile({ filePath: full, filename: rel, cwd: targetDir, pythonBin: pyBin });
+            if (daRes.stdout) consoleOutput += `\n\n${daRes.stdout.trim()}`;
+          }
+        }
 
         logBuffer.push(consoleOutput);
         fs.writeFileSync(
@@ -1061,6 +1085,46 @@ export const generateManagedProjectPreview = async (options = {}) => {
         );
         executionStatus = 'COMPLETED';
         buildStatus = plsqlRes.success ? 'PASSED' : 'FAILED';
+      }
+      // CASE F: Data Analyst Project (Excel, CSV, Jupyter Notebook, Power BI)
+      else if (hasDataAnalyst) {
+        logBuffer.push(`✓ Detected: Data Analyst Project (${dataAnalystFiles.length} asset(s))`);
+        const sysPy = (await getSystemPythonCommand()) || 'python3';
+        const existingVenv = detectVenv(targetDir);
+        const pyBin = existingVenv.exists && existingVenv.pythonPath ? existingVenv.pythonPath : sysPy;
+        const outputSections = [];
+
+        for (const rel of dataAnalystFiles.slice(0, 6)) {
+          const full = path.join(targetDir, rel);
+          const lower = rel.toLowerCase();
+          logBuffer.push(`$ inspecting ${rel}...`);
+          let res;
+          if (/\.(xlsx|xlsm|xls|xlsb|csv)$/i.test(lower)) {
+            res = await executeExcelOrCsv({ filePath: full, filename: rel, cwd: targetDir, pythonBin: pyBin });
+          } else if (lower.endsWith('.ipynb')) {
+            res = await executeJupyterNotebook({ filePath: full, filename: rel, cwd: targetDir, pythonBin: pyBin });
+          } else {
+            res = await inspectPowerBiFile({ filePath: full, filename: rel, cwd: targetDir, pythonBin: pyBin });
+          }
+          const txt = [res.stdout, res.stderr].filter(Boolean).join('\n').trim();
+          if (txt) outputSections.push(txt);
+        }
+
+        const consoleOutput = outputSections.join('\n\n') || `Verified ${dataAnalystFiles.length} Data Analyst file(s).`;
+        logBuffer.push(consoleOutput);
+        fs.writeFileSync(
+          path.join(targetDir, 'index.html'),
+          generateLiveAppTemplateHtml({
+            previewDirName,
+            projectTitle: safeTitle,
+            entryFile: dataAnalystFiles[0],
+            consoleOutput,
+            files,
+          }),
+          'utf8'
+        );
+        executionStatus = 'COMPLETED';
+        buildStatus = 'PASSED';
       }
     } else {
       // Source acquired fallback: Render clean live application UI template

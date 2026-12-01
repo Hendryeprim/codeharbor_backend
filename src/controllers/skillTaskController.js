@@ -1582,12 +1582,15 @@ export const runAdminSubmissionCode = async (req, res, next) => {
 
     let result;
     if (Array.isArray(sub.projectFiles) && sub.projectFiles.length > 0) {
-      const preferredNames = ['main.py', 'app.py', 'agent.py', 'index.py', 'solution.py', 'Main.java', 'main.sql', 'solution.sql', 'main.pls'];
+      const preferredNames = [
+        'main.py', 'app.py', 'analysis.py', 'eda.py', 'agent.py', 'index.py', 'solution.py',
+        'main.ipynb', 'analysis.ipynb', 'Main.java', 'main.sql', 'queries.sql', 'solution.sql', 'main.pls',
+      ];
       const picked =
         preferredNames
           .map((n) => sub.projectFiles.find((f) => (f.filename || f.path || '').toLowerCase() === n.toLowerCase()))
           .find(Boolean) ||
-        sub.projectFiles.find((f) => /\.(py|java|sql|pls|plsql|js)$/i.test(f.filename || f.path || '')) ||
+        sub.projectFiles.find((f) => /\.(py|ipynb|java|sql|pls|plsql|js|xlsx|xlsm|xls|csv|pbix|pbit|dax|pq)$/i.test(f.filename || f.path || '')) ||
         sub.projectFiles[0];
       const entryFile = picked?.filename || picked?.path || 'main.py';
 

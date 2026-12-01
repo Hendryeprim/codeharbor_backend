@@ -3,6 +3,11 @@ import path from 'path';
 import os from 'os';
 import { spawn } from 'child_process';
 import { detectLanguageFromFilename, executeCodeSnippet } from './codeExecutionService.js';
+import {
+  executeExcelOrCsv,
+  executeJupyterNotebook,
+  inspectPowerBiFile,
+} from './dataAnalystExecutionService.js';
 import { activeExecutionsMap, getAvailablePort, waitForPort } from './isolatedExecutionWorker.js';
 import {
   getTaskWorkspaceDir,
@@ -339,6 +344,67 @@ export const startInteractiveSession = async ({
         const pyBin = venv.exists && venv.pythonPath ? `"${venv.pythonPath}"` : (await getSystemPythonCommand()) || 'python3';
         command = `${pyBin} -u ${rest}`;
       }
+    } else if (/^(excel|csv|powerbi|pbi|jupyter|notebook|sql)\s+(.+)$/i.test(trimmedCmd)) {
+      const m = trimmedCmd.match(/^(excel|csv|powerbi|pbi|jupyter|notebook|sql)\s+(.+)$/i);
+      const verb = m[1].toLowerCase();
+      const targetArg = m[2].trim().replace(/^["']|["']$/g, '');
+      const targetAbs = path.resolve(absCwd, targetArg);
+      const pyBin = venv.exists && venv.pythonPath ? venv.pythonPath : await getSystemPythonCommand();
+      if (!fs.existsSync(targetAbs)) {
+        return createImmediateSession({
+          userId,
+          workspaceDir,
+          relCwd,
+          venv,
+          detectedLanguage: 'Data Analyst',
+          stderr: `File not found in workspace: ${targetArg}\n`,
+          exitCode: 1,
+        });
+      }
+      if (verb === 'sql') {
+        const sqlContent = fs.readFileSync(targetAbs, 'utf8');
+        const isPlsqlCtx =
+          targetArg.toLowerCase().endsWith('.pls') ||
+          targetArg.toLowerCase().endsWith('.plsql') ||
+          String(skillSlug || '').toLowerCase().includes('pl');
+        const sqlRes = await executeCodeSnippet({
+          language: isPlsqlCtx ? 'plsql' : 'sql',
+          code: sqlContent,
+          dbPath: workspaceDbPath,
+          resetDb: true,
+          autoPreviewTables: true,
+        });
+        return createImmediateSession({
+          userId,
+          workspaceDir,
+          relCwd,
+          venv,
+          detectedLanguage: sqlRes.detectedLanguage || 'SQL',
+          stdout: sqlRes.stdout,
+          stderr: sqlRes.stderr,
+          exitCode: sqlRes.exitCode ?? 0,
+          executionTimeMs: sqlRes.executionTimeMs ?? 0,
+        });
+      }
+      const runnerRes =
+        verb === 'excel' || verb === 'csv'
+          ? await executeExcelOrCsv({ filePath: targetAbs, filename: targetArg, cwd: absCwd, pythonBin: pyBin })
+          : verb === 'jupyter' || verb === 'notebook'
+          ? await executeJupyterNotebook({ filePath: targetAbs, filename: targetArg, cwd: absCwd, pythonBin: pyBin })
+          : await inspectPowerBiFile({ filePath: targetAbs, filename: targetArg, cwd: absCwd, pythonBin: pyBin });
+      const langLabel =
+        verb === 'csv' ? 'CSV' : verb === 'excel' ? 'Excel' : verb === 'jupyter' || verb === 'notebook' ? 'Jupyter Notebook' : 'Power BI';
+      return createImmediateSession({
+        userId,
+        workspaceDir,
+        relCwd,
+        venv,
+        detectedLanguage: langLabel,
+        stdout: runnerRes.stdout,
+        stderr: runnerRes.stderr,
+        exitCode: runnerRes.exitCode ?? 0,
+        executionTimeMs: runnerRes.executionTimeMs ?? 0,
+      });
     } else if (os.platform() === 'win32' && /^ls(\s+.*)?$/i.test(trimmedCmd)) {
       detectedLanguage = 'Shell';
       command = trimmedCmd.replace(/^ls\b/i, 'dir');
@@ -363,7 +429,17 @@ export const startInteractiveSession = async ({
     const isPlsql = detected === 'plsql' || String(skillSlug || '').toLowerCase().includes('plsql') || String(skillSlug || '').toLowerCase().includes('pl/sql');
     const isGenAi = String(skillSlug || '').toLowerCase().includes('gen');
     detectedLanguage =
-      detected === 'javascript'
+      detected === 'excel'
+        ? 'Excel'
+        : detected === 'csv'
+        ? 'CSV'
+        : detected === 'ipynb'
+        ? 'Jupyter Notebook'
+        : detected === 'powerbi'
+        ? 'Power BI'
+        : detected === 'dax'
+        ? 'Power BI (DAX)'
+        : detected === 'javascript'
         ? 'JavaScript'
         : detected === 'java'
         ? 'Java'
@@ -374,6 +450,53 @@ export const startInteractiveSession = async ({
         : isGenAi
         ? 'Python (Gen AI)'
         : 'Python';
+
+    if (detected === 'excel' || detected === 'csv' || detected === 'ipynb' || detected === 'powerbi' || detected === 'dax') {
+      const targetFile = Array.isArray(files)
+        ? files.find((f) => (f.filename || f.path || '').replace(/\\/g, '/') === safeEntry)
+        : null;
+      const pyBin = venv.exists && venv.pythonPath ? venv.pythonPath : await getSystemPythonCommand();
+      const entryAbs = path.join(workspaceDir, safeEntry);
+      const runnerRes =
+        detected === 'excel' || detected === 'csv'
+          ? await executeExcelOrCsv({
+              filePath: fs.existsSync(entryAbs) ? entryAbs : null,
+              content: targetFile?.content ?? code,
+              isBinary: targetFile?.isBinary,
+              contentBase64: targetFile?.contentBase64,
+              filename: safeEntry,
+              cwd: workspaceDir,
+              pythonBin: pyBin,
+            })
+          : detected === 'ipynb'
+          ? await executeJupyterNotebook({
+              filePath: fs.existsSync(entryAbs) ? entryAbs : null,
+              content: targetFile?.content ?? code,
+              filename: safeEntry,
+              cwd: workspaceDir,
+              pythonBin: pyBin,
+            })
+          : await inspectPowerBiFile({
+              filePath: fs.existsSync(entryAbs) ? entryAbs : null,
+              content: targetFile?.content ?? code,
+              isBinary: targetFile?.isBinary,
+              contentBase64: targetFile?.contentBase64,
+              filename: safeEntry,
+              cwd: workspaceDir,
+              pythonBin: pyBin,
+            });
+      return createImmediateSession({
+        userId,
+        workspaceDir,
+        relCwd,
+        venv,
+        detectedLanguage,
+        stdout: runnerRes.stdout,
+        stderr: runnerRes.stderr,
+        exitCode: runnerRes.exitCode ?? 0,
+        executionTimeMs: runnerRes.executionTimeMs ?? 0,
+      });
+    }
 
     if (detected === 'sql' || detected === 'plsql') {
       const targetFile = Array.isArray(files)

@@ -3,7 +3,13 @@ import AdmZip from 'adm-zip';
 const REPO_CACHE = new Map();
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const MAX_FILES = 150;
-const MAX_FILE_SIZE_BYTES = 300 * 1024; // 300 KB per file for editor
+const MAX_FILE_SIZE_BYTES = 1024 * 1024; // 1 MB per text/data file
+const MAX_BINARY_DATA_SIZE_BYTES = 15 * 1024 * 1024; // 15 MB for Excel / Power BI files
+
+const DATA_BINARY_EXTENSIONS = new Set([
+  '.xlsx', '.xlsm', '.xls', '.xlsb',
+  '.pbix', '.pbit',
+]);
 
 const IGNORED_SEGMENTS = new Set([
   '.git',
@@ -168,16 +174,32 @@ export const fetchGithubRepoFiles = async (repoUrl, branchHint = 'main') => {
     if (!relPath || isIgnoredPath(relPath)) continue;
 
     const rawData = entry.getData();
-    if (rawData.length > MAX_FILE_SIZE_BYTES) continue;
-    if (isBinaryFile(relPath, rawData)) continue;
+    const ext = relPath.includes('.') ? relPath.slice(relPath.lastIndexOf('.')).toLowerCase() : '';
+    const isDataBinary = DATA_BINARY_EXTENSIONS.has(ext);
 
-    files.push({
-      path: relPath,
-      filename: relPath,
-      name: relPath.split('/').pop(),
-      content: rawData.toString('utf8'),
-      size: rawData.length,
-    });
+    if (isDataBinary) {
+      if (rawData.length > MAX_BINARY_DATA_SIZE_BYTES) continue;
+      files.push({
+        path: relPath,
+        filename: relPath,
+        name: relPath.split('/').pop(),
+        isBinary: true,
+        contentBase64: rawData.toString('base64'),
+        content: `[Binary ${ext.toUpperCase().slice(1)} File — ${(rawData.length / 1024).toFixed(1)} KB]\nClick "Run Code" to inspect sheets, columns, visuals, and data summary.`,
+        size: rawData.length,
+      });
+    } else {
+      if (rawData.length > MAX_FILE_SIZE_BYTES) continue;
+      if (isBinaryFile(relPath, rawData)) continue;
+
+      files.push({
+        path: relPath,
+        filename: relPath,
+        name: relPath.split('/').pop(),
+        content: rawData.toString('utf8'),
+        size: rawData.length,
+      });
+    }
 
     if (files.length >= MAX_FILES) break;
   }
@@ -206,7 +228,11 @@ export const buildWorkspaceZipBuffer = (files = []) => {
       .replace(/\\/g, '/')
       .replace(/^\/+/, '');
     if (!cleanPath || cleanPath.includes('..')) continue;
-    zip.addFile(cleanPath, Buffer.from(String(file.content ?? ''), 'utf8'));
+    if (file.isBinary && file.contentBase64) {
+      zip.addFile(cleanPath, Buffer.from(file.contentBase64, 'base64'));
+    } else {
+      zip.addFile(cleanPath, Buffer.from(String(file.content ?? ''), 'utf8'));
+    }
   }
   return zip.toBuffer();
 };

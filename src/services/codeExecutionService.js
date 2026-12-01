@@ -4,6 +4,11 @@ import os from 'os';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { executePlsql } from './plsqlExecutionService.js';
+import {
+  executeExcelOrCsv,
+  executeJupyterNotebook,
+  inspectPowerBiFile,
+} from './dataAnalystExecutionService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -322,6 +327,7 @@ const runIsolatedProcess = ({ command, args = [], cwd, timeoutMs = 8000, input =
       PYTHONDONTWRITEBYTECODE: '1',
       PYTHONIOENCODING: 'utf-8',
       PYTHONUTF8: '1',
+      MPLBACKEND: 'Agg',
       STREAMLIT_SERVER_HEADLESS: 'true',
       STREAMLIT_BROWSER_GATHER_USAGE_STATS: 'false',
       STREAMLIT_LOGGER_LEVEL: 'error',
@@ -425,6 +431,11 @@ export const detectLanguageFromFilename = (filename = '', fallback = 'python') =
   const lower = String(filename || '').toLowerCase().trim();
   const fb = (fallback || 'python').toLowerCase().trim();
   if (lower.endsWith('.py')) return 'python';
+  if (lower.endsWith('.ipynb')) return 'ipynb';
+  if (lower.endsWith('.xlsx') || lower.endsWith('.xlsm') || lower.endsWith('.xls') || lower.endsWith('.xlsb')) return 'excel';
+  if (lower.endsWith('.csv')) return 'csv';
+  if (lower.endsWith('.pbix') || lower.endsWith('.pbit')) return 'powerbi';
+  if (lower.endsWith('.dax') || lower.endsWith('.pq')) return 'dax';
   if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) return 'javascript';
   if (lower.endsWith('.java')) return 'java';
   if (lower.endsWith('.pls') || lower.endsWith('.plsql')) return 'plsql';
@@ -439,6 +450,60 @@ const hasPlsqlConstructs = (code = '') =>
     String(code || '')
   );
 
+const runDataAnalystTarget = async ({ detected, filename, filePath, content, isBinary, contentBase64, cwd, pythonBin, timeoutMs = 15000 }) => {
+  const pyBin = pythonBin || (await getPythonCommand());
+  if (detected === 'excel' || detected === 'csv') {
+    const res = await executeExcelOrCsv({
+      filePath,
+      content,
+      isBinary,
+      contentBase64,
+      filename,
+      cwd,
+      pythonBin: pyBin,
+      timeoutMs,
+    });
+    return {
+      success: res.exitCode === 0,
+      ...res,
+      detectedLanguage: detected === 'csv' ? 'CSV' : 'Excel',
+    };
+  }
+  if (detected === 'ipynb') {
+    const res = await executeJupyterNotebook({
+      filePath,
+      content,
+      filename,
+      cwd,
+      pythonBin: pyBin,
+      timeoutMs: Math.max(timeoutMs, 20000),
+    });
+    return {
+      success: res.exitCode === 0,
+      ...res,
+      detectedLanguage: 'Jupyter Notebook',
+    };
+  }
+  if (detected === 'powerbi' || detected === 'dax') {
+    const res = await inspectPowerBiFile({
+      filePath,
+      content,
+      isBinary,
+      contentBase64,
+      filename,
+      cwd,
+      pythonBin: pyBin,
+      timeoutMs,
+    });
+    return {
+      success: res.exitCode === 0,
+      ...res,
+      detectedLanguage: detected === 'dax' ? 'Power BI (DAX)' : 'Power BI',
+    };
+  }
+  return null;
+};
+
 /**
  * Main Code Execution API for Employee and Admin Runners
  */
@@ -450,6 +515,9 @@ export const executeCodeSnippet = async ({
   dbPath = ':memory:',
   resetDb = false,
   autoPreviewTables = true,
+  filename = '',
+  isBinary = false,
+  contentBase64 = '',
 }) => {
   const normLang = (language || '').toLowerCase().trim();
   const isPlsql = normLang === 'plsql' || normLang === 'pl/sql' || normLang === 'pl-sql';
@@ -458,14 +526,32 @@ export const executeCodeSnippet = async ({
     normLang === 'gen-ai' ||
     normLang === 'generative ai' ||
     normLang === 'ai';
+  const isDataAnalystSkill =
+    normLang === 'data analysis' ||
+    normLang === 'data-analysis' ||
+    normLang === 'data analyst' ||
+    normLang === 'data-analyst';
   const execId = `exec_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
   const workDir = path.join(TEMP_EXEC_DIR, execId);
+
+  // 0. Data Analyst structured files (Excel, CSV, Jupyter Notebook, Power BI)
+  if (normLang === 'excel' || normLang === 'csv' || normLang === 'ipynb' || normLang === 'powerbi' || normLang === 'dax') {
+    return await runDataAnalystTarget({
+      detected: normLang,
+      filename: filename || (normLang === 'csv' ? 'data.csv' : normLang === 'ipynb' ? 'notebook.ipynb' : normLang === 'dax' ? 'measures.dax' : normLang === 'powerbi' ? 'report.pbix' : 'workbook.xlsx'),
+      content: code,
+      isBinary,
+      contentBase64,
+      pythonBin,
+      timeoutMs: Math.max(timeoutMs, 15000),
+    });
+  }
 
   // 1. PL/SQL & SQL Execution
   if (isPlsql || (normLang === 'sql' && hasPlsqlConstructs(code))) {
     return await executePlsql(code, Math.max(timeoutMs, 10000), { dbPath, resetDb });
   }
-  if (normLang === 'sql') {
+  if (normLang === 'sql' || (isDataAnalystSkill && /^\s*(?:--|\/\*|SELECT|WITH|CREATE|INSERT|UPDATE|DELETE|DROP|ALTER|PRAGMA)\b/i.test(code))) {
     const sqlRes = await executeSql(code, timeoutMs, { dbPath, resetDb, autoPreviewTables });
     return { ...sqlRes, detectedLanguage: 'SQL' };
   }
@@ -476,8 +562,7 @@ export const executeCodeSnippet = async ({
     // 2. Python / Data Analysis / Software Testing / Gen AI
     if (
       normLang === 'python' ||
-      normLang === 'data analysis' ||
-      normLang === 'data-analysis' ||
+      isDataAnalystSkill ||
       normLang === 'software testing' ||
       normLang === 'software-testing' ||
       isGenAi ||
@@ -619,12 +704,16 @@ export const executeMultiFileProject = async ({
 
   try {
     for (const f of files) {
-      if (!f.filename || typeof f.content !== 'string') continue;
+      if (!f.filename) continue;
       const cleanPath = f.filename.replace(/\\/g, '/').replace(/^[\/]+/, '');
       if (cleanPath.includes('..')) continue;
       const fullPath = path.join(workDir, cleanPath);
       fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-      fs.writeFileSync(fullPath, f.content, 'utf8');
+      if (f.isBinary && typeof f.contentBase64 === 'string') {
+        fs.writeFileSync(fullPath, Buffer.from(f.contentBase64, 'base64'));
+      } else if (typeof f.content === 'string') {
+        fs.writeFileSync(fullPath, f.content, 'utf8');
+      }
     }
 
     const safeEntry = String(entryFile || 'main.py').replace(/\\/g, '/').replace(/^[\/]+/, '');
@@ -641,6 +730,21 @@ export const executeMultiFileProject = async ({
 
     const detected = detectLanguageFromFilename(safeEntry, skillSlug);
     const isPlsqlSkill = normSkill.includes('plsql') || normSkill.includes('pl/sql') || normSkill.includes('pl-sql');
+
+    if (detected === 'excel' || detected === 'csv' || detected === 'ipynb' || detected === 'powerbi' || detected === 'dax') {
+      const target = files.find((f) => (f.filename || f.path || '').replace(/\\/g, '/') === safeEntry);
+      return await runDataAnalystTarget({
+        detected,
+        filename: safeEntry,
+        filePath: path.join(workDir, safeEntry),
+        content: target?.content,
+        isBinary: target?.isBinary,
+        contentBase64: target?.contentBase64,
+        cwd: workDir,
+        pythonBin,
+        timeoutMs: Math.max(timeoutMs, 15000),
+      });
+    }
 
     if (detected === 'plsql' || (detected === 'sql' && isPlsqlSkill)) {
       const target = files.find((f) => (f.filename || '').replace(/\\/g, '/') === safeEntry);
