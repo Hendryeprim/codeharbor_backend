@@ -6,6 +6,7 @@ import {
   attachTerminalStream,
   sendTerminalInput,
   stopInteractiveSession,
+  stopTaskPreviewServer,
 } from '../services/interactiveTerminalService.js';
 import {
   getTaskWorkspaceDir,
@@ -923,6 +924,12 @@ export const stopTaskTerminal = (req, res) => {
   const { sessionId } = req.params;
   stopInteractiveSession(sessionId, req.user.id);
   res.status(200).json({ success: true });
+};
+
+export const stopTaskPreview = (req, res) => {
+  const { taskId } = req.params;
+  const stopped = stopTaskPreviewServer(req.user.id, taskId);
+  res.status(200).json({ success: true, stopped });
 };
 
 /**

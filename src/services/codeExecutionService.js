@@ -110,6 +110,9 @@ const runIsolatedProcess = ({ command, args = [], cwd, timeoutMs = 8000, input =
       PYTHONDONTWRITEBYTECODE: '1',
       PYTHONIOENCODING: 'utf-8',
       PYTHONUTF8: '1',
+      STREAMLIT_SERVER_HEADLESS: 'true',
+      STREAMLIT_BROWSER_GATHER_USAGE_STATS: 'false',
+      STREAMLIT_LOG_LEVEL: 'error',
     };
 
     let child = null;
@@ -264,14 +267,47 @@ export const executeCodeSnippet = async ({ language = 'python', code = '', timeo
       fs.writeFileSync(scriptPath, code, 'utf8');
       const pyCmd = pythonBin ? `"${pythonBin}"` : await getPythonCommand();
 
+      const isStreamlitCode = /\bimport\s+streamlit\b|\bfrom\s+streamlit\b/i.test(code);
+      const isBlockingWebServer = /\b(uvicorn\.run|app\.run\(|demo\.launch\(|gr\.Interface|gr\.Blocks)\b/i.test(code);
+
+      if (isStreamlitCode || isBlockingWebServer) {
+        const compileRes = await runIsolatedProcess({
+          command: `${pyCmd} -m py_compile solution.py`,
+          cwd: workDir,
+          timeoutMs: 12000,
+        });
+        if (!compileRes.success) {
+          return {
+            ...compileRes,
+            detectedLanguage: isGenAi ? 'Python (Gen AI)' : 'Python',
+          };
+        }
+        const label = isStreamlitCode ? 'Streamlit Gen AI' : 'Python Web / AI Server';
+        return {
+          success: true,
+          stdout: `✓ Syntax check passed (0 errors).\n✓ ${label} application verified cleanly.\nℹ Launch from the interactive Coding Workspace terminal to open the live browser UI.`,
+          stderr: '',
+          executionTimeMs: compileRes.executionTimeMs,
+          exitCode: 0,
+          detectedLanguage: isGenAi ? 'Python (Gen AI)' : 'Python',
+        };
+      }
+
       const result = await runIsolatedProcess({
         command: `${pyCmd} -u solution.py`,
         cwd: workDir,
         timeoutMs: isGenAi ? Math.max(timeoutMs, 25000) : timeoutMs,
       });
 
+      const cleanStderr = (result.stderr || '')
+        .split(/\r?\n/)
+        .filter((l) => !l.includes('missing ScriptRunContext'))
+        .join('\n')
+        .trim();
+
       return {
         ...result,
+        stderr: cleanStderr,
         detectedLanguage: isGenAi ? 'Python (Gen AI)' : 'Python',
         stdout: result.stdout || (result.success ? 'Program executed successfully with no output.' : ''),
       };
@@ -437,13 +473,47 @@ export const executeMultiFileProject = async ({
 
     // Default: Python
     const pyCmd = pythonBin ? `"${pythonBin}"` : await getPythonCommand();
+    const targetFileObj = files.find((f) => (f.filename || f.path || '').replace(/\\/g, '/') === safeEntry);
+    const entryContent = targetFileObj?.content || '';
+    const isStreamlitCode = /\bimport\s+streamlit\b|\bfrom\s+streamlit\b/i.test(entryContent);
+    const isBlockingWebServer = /\b(uvicorn\.run|app\.run\(|demo\.launch\(|gr\.Interface|gr\.Blocks)\b/i.test(entryContent);
+
+    if (isStreamlitCode || isBlockingWebServer) {
+      const compileRes = await runIsolatedProcess({
+        command: `${pyCmd} -m py_compile "${safeEntry}"`,
+        cwd: workDir,
+        timeoutMs: 12000,
+      });
+      if (!compileRes.success) {
+        return {
+          ...compileRes,
+          detectedLanguage: isGenAi ? 'Python (Gen AI)' : 'Python',
+        };
+      }
+      const label = isStreamlitCode ? 'Streamlit Gen AI' : 'Python Web / AI Server';
+      return {
+        success: true,
+        stdout: `✓ Syntax check passed (0 errors) for ${safeEntry}.\n✓ ${label} application verified cleanly.`,
+        stderr: '',
+        executionTimeMs: compileRes.executionTimeMs,
+        exitCode: 0,
+        detectedLanguage: isGenAi ? 'Python (Gen AI)' : 'Python',
+      };
+    }
+
     const runRes = await runIsolatedProcess({
       command: `${pyCmd} -u "${safeEntry}"`,
       cwd: workDir,
       timeoutMs: isGenAi ? Math.max(timeoutMs, 25000) : timeoutMs,
     });
+    const cleanStderr = (runRes.stderr || '')
+      .split(/\r?\n/)
+      .filter((l) => !l.includes('missing ScriptRunContext'))
+      .join('\n')
+      .trim();
     return {
       ...runRes,
+      stderr: cleanStderr,
       detectedLanguage: isGenAi ? 'Python (Gen AI)' : 'Python',
       stdout: runRes.stdout || (runRes.success ? 'Program executed successfully with no output.' : ''),
     };

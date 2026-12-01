@@ -3,6 +3,7 @@ import path from 'path';
 import os from 'os';
 import { spawn } from 'child_process';
 import { detectLanguageFromFilename, executeCodeSnippet } from './codeExecutionService.js';
+import { activeExecutionsMap, getAvailablePort, waitForPort } from './isolatedExecutionWorker.js';
 import {
   getTaskWorkspaceDir,
   syncWorkspaceFiles,
@@ -15,7 +16,53 @@ import {
 const SESSIONS = new Map();
 const WORKSPACE_CWDS = new Map(); // key: `${userId}_${taskId}` -> relative cwd string
 const MAX_SESSION_MS = 180000; // 3 minutes max per interactive/pip run
+const MAX_PREVIEW_SERVER_MS = 15 * 60 * 1000; // 15 minutes max for live workspace Streamlit app
 const MAX_OUTPUT_CHARS = 350000;
+
+const buildWorkspacePreviewKey = (userId, taskId) => {
+  const cleanUser = String(userId || 'u').replace(/[^a-zA-Z0-9]/g, '').slice(0, 12);
+  const cleanTask = String(taskId || 't').replace(/[^a-zA-Z0-9]/g, '').slice(0, 12);
+  return `ws_${cleanUser}_${cleanTask}`;
+};
+
+const getCanonicalWorkspacePreviewUrl = (previewKey) => {
+  const subpath = `/api/preview/${previewKey}/`;
+  if (process.env.BACKEND_PUBLIC_URL) {
+    return `${process.env.BACKEND_PUBLIC_URL.replace(/\/$/, '')}${subpath}`;
+  }
+  if (process.env.NODE_ENV === 'production') {
+    return `https://api.coderharbor.com${subpath}`;
+  }
+  const port = process.env.PORT || 5050;
+  return `http://localhost:${port}${subpath}`;
+};
+
+export const stopTaskPreviewServer = (userId, taskId) => {
+  const previewKey = buildWorkspacePreviewKey(userId, taskId);
+  const existing = activeExecutionsMap.get(previewKey);
+  if (!existing) return false;
+  if (existing.expiryTimer) clearTimeout(existing.expiryTimer);
+  try {
+    if (existing.child) {
+      if (os.platform() === 'win32') {
+        spawn(`taskkill /pid ${existing.child.pid} /T /F`, { shell: true });
+      } else {
+        existing.child.kill('SIGTERM');
+      }
+    }
+  } catch {}
+  activeExecutionsMap.delete(previewKey);
+  return true;
+};
+
+const isStreamlitFileContent = (absPath, fallbackContent = '') => {
+  try {
+    const content = fs.existsSync(absPath) ? fs.readFileSync(absPath, 'utf8') : String(fallbackContent || '');
+    return /\bimport\s+streamlit\b|\bfrom\s+streamlit\b/i.test(content);
+  } catch {
+    return /\bimport\s+streamlit\b|\bfrom\s+streamlit\b/i.test(String(fallbackContent || ''));
+  }
+};
 
 const isCommandAvailable = (cmd) =>
   new Promise((resolve) => {
@@ -187,12 +234,17 @@ export const startInteractiveSession = async ({
   let command = '';
   let detectedLanguage = 'Python';
   let isEnvMutation = false;
+  let streamlitTarget = null;
 
   if (trimmedCmd) {
     const lower = trimmedCmd.toLowerCase();
     isEnvMutation = /\b(pip|pip3|venv|virtualenv|requirements\.txt)\b/.test(lower);
 
-    if (lower.startsWith('pip ') || lower === 'pip' || lower.startsWith('pip3 ') || lower === 'pip3') {
+    const stCmdMatch = trimmedCmd.match(/^(?:(?:python|python3|py)\s+-m\s+)?streamlit\s+run\s+([^\s]+)(?:\s+.*)?$/i);
+    if (stCmdMatch) {
+      detectedLanguage = 'Python (Gen AI)';
+      streamlitTarget = stCmdMatch[1].replace(/^["']|["']$/g, '');
+    } else if (lower.startsWith('pip ') || lower === 'pip' || lower.startsWith('pip3 ') || lower === 'pip3') {
       detectedLanguage = 'Python';
       const pipSub = trimmedCmd.replace(/^pip3?\s*/i, '');
       if (venv.exists && venv.pythonPath) {
@@ -230,9 +282,16 @@ export const startInteractiveSession = async ({
       command = trimmedCmd.replace(/^(python|python3|py)\b/i, sysPy);
     } else if (/^(python|python3|py)\s+/i.test(trimmedCmd)) {
       detectedLanguage = 'Python';
-      const rest = trimmedCmd.replace(/^(python|python3|py)\s+/i, '');
-      const pyBin = venv.exists && venv.pythonPath ? `"${venv.pythonPath}"` : (await getSystemPythonCommand()) || 'python3';
-      command = `${pyBin} -u ${rest}`;
+      const rest = trimmedCmd.replace(/^(python|python3|py)\s+/i, '').trim();
+      const firstArg = rest.split(/\s+/)[0]?.replace(/^["']|["']$/g, '') || '';
+      const candidateAbs = path.resolve(absCwd, firstArg);
+      if (firstArg.endsWith('.py') && isStreamlitFileContent(candidateAbs, code)) {
+        detectedLanguage = 'Python (Gen AI)';
+        streamlitTarget = firstArg;
+      } else {
+        const pyBin = venv.exists && venv.pythonPath ? `"${venv.pythonPath}"` : (await getSystemPythonCommand()) || 'python3';
+        command = `${pyBin} -u ${rest}`;
+      }
     } else if (os.platform() === 'win32' && /^ls(\s+.*)?$/i.test(trimmedCmd)) {
       detectedLanguage = 'Shell';
       command = trimmedCmd.replace(/^ls\b/i, 'dir');
@@ -314,9 +373,162 @@ export const startInteractiveSession = async ({
       const cp = entryDir && entryDir !== '.' ? `-cp "${entryDir}"` : '';
       command = `javac "${safeEntry}" && java ${cp} ${className}`.trim();
     } else {
-      const pyBin = venv.exists && venv.pythonPath ? `"${venv.pythonPath}"` : (await getSystemPythonCommand()) || 'python3';
-      command = `${pyBin} -u "${safeEntry}"`;
+      const entryAbs = path.join(workspaceDir, safeEntry);
+      const targetFile = Array.isArray(files)
+        ? files.find((f) => (f.filename || f.path || '').replace(/\\/g, '/') === safeEntry)
+        : null;
+      if (isStreamlitFileContent(entryAbs, targetFile?.content ?? code)) {
+        detectedLanguage = 'Python (Gen AI)';
+        streamlitTarget = safeEntry;
+      } else {
+        const pyBin = venv.exists && venv.pythonPath ? `"${venv.pythonPath}"` : (await getSystemPythonCommand()) || 'python3';
+        command = `${pyBin} -u "${safeEntry}"`;
+      }
     }
+  }
+
+  // Launch Streamlit as a real proxied web server instead of bare python mode
+  if (streamlitTarget) {
+    stopTaskPreviewServer(userId, taskId);
+    const previewKey = buildWorkspacePreviewKey(userId, taskId);
+    const previewPort = await getAvailablePort(42000, 48999);
+    const pyBin = venv.exists && venv.pythonPath ? `"${venv.pythonPath}"` : (await getSystemPythonCommand()) || 'python3';
+    const safeEnv = buildSafeEnv(workspaceDir, venv);
+    const stCmd = `${pyBin} -m streamlit run "${streamlitTarget}" --server.port ${previewPort} --server.address 127.0.0.1 --server.headless true --server.enableCORS false --server.enableXsrfProtection false --server.baseUrlPath "/api/preview/${previewKey}" --browser.gatherUsageStats false`;
+
+    const sessionId = `term_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+    const child = spawn(stCmd, [], {
+      cwd: absCwd,
+      env: safeEnv,
+      shell: true,
+      windowsHide: true,
+    });
+
+    const session = {
+      id: sessionId,
+      userId,
+      workspaceDir,
+      relCwd,
+      child,
+      res: null,
+      buffer: [],
+      closed: false,
+      detachedServer: false,
+      outputLen: 0,
+      detectedLanguage: 'Python (Gen AI)',
+      isEnvMutation: false,
+      startTime: Date.now(),
+      timer: null,
+    };
+
+    emitEvent(session, 'stdout', { text: `Starting Streamlit Gen AI server for ${streamlitTarget}...\n` });
+
+    child.stdout.on('data', (chunk) => {
+      const text = chunk.toString();
+      session.outputLen += text.length;
+      if (session.outputLen <= MAX_OUTPUT_CHARS && !session.closed) {
+        emitEvent(session, 'stdout', { text });
+      }
+    });
+
+    child.stderr.on('data', (chunk) => {
+      const text = chunk.toString();
+      session.outputLen += text.length;
+      if (session.outputLen <= MAX_OUTPUT_CHARS && !session.closed) {
+        emitEvent(session, 'stderr', { text });
+      }
+    });
+
+    child.on('close', (code) => {
+      activeExecutionsMap.delete(previewKey);
+      if (session.closed) return;
+      session.closed = true;
+      emitEvent(session, 'exit', {
+        exitCode: code ?? 1,
+        executionTimeMs: Date.now() - session.startTime,
+        cwd: relCwd,
+        venv: { exists: venv.exists, name: venv.name },
+      });
+      if (session.res && !session.res.writableEnded) session.res.end();
+      setTimeout(() => SESSIONS.delete(sessionId), 5000);
+    });
+
+    child.on('error', (err) => {
+      activeExecutionsMap.delete(previewKey);
+      if (session.closed) return;
+      session.closed = true;
+      emitEvent(session, 'stderr', { text: `\nFailed to launch Streamlit server: ${err.message}\n` });
+      emitEvent(session, 'exit', {
+        exitCode: 1,
+        executionTimeMs: Date.now() - session.startTime,
+        cwd: relCwd,
+        venv: { exists: venv.exists, name: venv.name },
+      });
+      if (session.res && !session.res.writableEnded) session.res.end();
+      setTimeout(() => SESSIONS.delete(sessionId), 5000);
+    });
+
+    SESSIONS.set(sessionId, session);
+
+    // Wait in background for Streamlit HTTP server to accept connections, then emit preview URL & detach cleanly
+    (async () => {
+      const ready = await waitForPort(previewPort, 18000);
+      if (session.closed) return;
+
+      if (ready) {
+        const previewUrl = getCanonicalWorkspacePreviewUrl(previewKey);
+        const expiryTimer = setTimeout(() => {
+          stopTaskPreviewServer(userId, taskId);
+        }, MAX_PREVIEW_SERVER_MS);
+
+        activeExecutionsMap.set(previewKey, {
+          port: previewPort,
+          child,
+          userId,
+          taskId,
+          preservePrefix: true,
+          startedAt: Date.now(),
+          expiryTimer,
+        });
+
+        session.detachedServer = true;
+        session.closed = true;
+        emitEvent(session, 'stdout', {
+          text: `\n✓ Streamlit server online on port ${previewPort}\n✓ Live Gen AI App Ready: ${previewUrl}\n`,
+        });
+        emitEvent(session, 'preview', { previewUrl, previewKey });
+        emitEvent(session, 'exit', {
+          exitCode: 0,
+          executionTimeMs: Date.now() - session.startTime,
+          cwd: relCwd,
+          venv: { exists: venv.exists, name: venv.name },
+          previewUrl,
+          previewKey,
+        });
+        if (session.res && !session.res.writableEnded) session.res.end();
+        setTimeout(() => SESSIONS.delete(sessionId), 5000);
+      } else {
+        emitEvent(session, 'stderr', {
+          text: `\n[Timeout]: Streamlit server did not become ready within 18s. Ensure 'streamlit' is installed in your active venv.\n`,
+        });
+        session.closed = true;
+        emitEvent(session, 'exit', {
+          exitCode: 1,
+          executionTimeMs: Date.now() - session.startTime,
+          cwd: relCwd,
+          venv: { exists: venv.exists, name: venv.name },
+        });
+        if (session.res && !session.res.writableEnded) session.res.end();
+        cleanupSession(sessionId);
+      }
+    })();
+
+    return {
+      sessionId,
+      detectedLanguage: 'Python (Gen AI)',
+      cwd: relCwd,
+      venv: { exists: venv.exists, name: venv.name },
+    };
   }
 
   const safeEnv = buildSafeEnv(workspaceDir, venv);
@@ -447,7 +659,7 @@ export const attachTerminalStream = (sessionId, userId, res) => {
   }
 
   res.on('close', () => {
-    if (!session.closed) {
+    if (!session.closed && !session.detachedServer) {
       cleanupSession(sessionId);
     }
   });

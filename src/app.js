@@ -416,11 +416,13 @@ const handlePreviewOrProxy = (req, res, next) => {
   res.setHeader('Referrer-Policy', 'unsafe-url');
   res.setHeader('Access-Control-Allow-Origin', '*');
 
-  // 1. Check if there is an active running process on an allocated port (dynamic dev server / Python / Vite)
+  // 1. Check if there is an active running process on an allocated port (dynamic dev server / Python / Streamlit / Vite)
   const active = activeExecutionsMap.get(cleanId) || activeExecutionsMap.get(rawId);
   if (active && active.port) {
     const routePrefixRegex = new RegExp(`^/(?:previews|api/proxy|api/preview)/${rawId}`);
-    const targetPath = req.originalUrl.replace(routePrefixRegex, '') || '/';
+    const targetPath = active.preservePrefix
+      ? req.originalUrl
+      : req.originalUrl.replace(routePrefixRegex, '') || '/';
     const proxyHeaders = { ...req.headers };
     proxyHeaders.host = `127.0.0.1:${active.port}`;
 

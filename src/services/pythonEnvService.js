@@ -162,6 +162,9 @@ export const buildSafeEnv = (workspaceDir, venvInfo = null) => {
     PYTHONIOENCODING: 'utf-8',
     PYTHONUTF8: '1',
     PIP_DISABLE_PIP_VERSION_CHECK: '1',
+    STREAMLIT_SERVER_HEADLESS: 'true',
+    STREAMLIT_BROWSER_GATHER_USAGE_STATS: 'false',
+    STREAMLIT_LOG_LEVEL: 'error',
   };
 
   if (venvInfo?.exists && venvInfo.venvDir) {

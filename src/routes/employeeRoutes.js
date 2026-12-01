@@ -30,6 +30,7 @@ import {
   streamTaskTerminal,
   sendTaskTerminalInput,
   stopTaskTerminal,
+  stopTaskPreview,
   getTaskEnvironmentStatus,
   createTaskVenv,
 } from '../controllers/skillTaskController.js';
@@ -83,6 +84,7 @@ router.post('/curriculum/tasks/:taskId/terminal/start', startTaskTerminal);
 router.get('/curriculum/tasks/:taskId/terminal/:sessionId/stream', streamTaskTerminal);
 router.post('/curriculum/tasks/:taskId/terminal/:sessionId/input', sendTaskTerminalInput);
 router.post('/curriculum/tasks/:taskId/terminal/:sessionId/stop', stopTaskTerminal);
+router.post('/curriculum/tasks/:taskId/preview/stop', stopTaskPreview);
 router.post('/curriculum/tasks/:taskId/env/status', getTaskEnvironmentStatus);
 router.post('/curriculum/tasks/:taskId/env/create-venv', createTaskVenv);
 router.post('/curriculum/tasks/:taskId/submit', submitTask);

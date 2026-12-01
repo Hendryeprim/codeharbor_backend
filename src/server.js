@@ -1,7 +1,9 @@
 import { execSync } from 'node:child_process';
+import net from 'node:net';
 import app from './app.js';
 import { config } from './config/index.js';
 import prisma from './database/prisma.js';
+import { activeExecutionsMap } from './services/isolatedExecutionWorker.js';
 
 const freePortIfOccupied = (port) => {
   try {
@@ -77,6 +79,52 @@ const startServer = async () => {
     }
 
     const server = await bindServerWithRetry(config.port, 2);
+
+    // WebSocket upgrade proxy for active preview servers (e.g. Streamlit /_stcore/stream, Gradio)
+    server.on('upgrade', (req, socket, head) => {
+      try {
+        const match = (req.url || '').match(/^\/(?:previews|api\/proxy|api\/preview)\/([a-zA-Z0-9_-]+)/);
+        if (!match || !match[1]) {
+          socket.destroy();
+          return;
+        }
+        const rawId = match[1];
+        const cleanId = rawId.replace(/^managed-/, '');
+        const active = activeExecutionsMap.get(cleanId) || activeExecutionsMap.get(rawId);
+        if (!active || !active.port) {
+          socket.destroy();
+          return;
+        }
+
+        const routePrefixRegex = new RegExp(`^/(?:previews|api/proxy|api/preview)/${rawId}`);
+        const targetPath = active.preservePrefix ? req.url : req.url.replace(routePrefixRegex, '') || '/';
+
+        const upstream = net.connect(active.port, '127.0.0.1', () => {
+          const headerLines = [`${req.method} ${targetPath} HTTP/${req.httpVersion}`];
+          for (let i = 0; i < req.rawHeaders.length; i += 2) {
+            const key = req.rawHeaders[i];
+            let val = req.rawHeaders[i + 1];
+            if (key.toLowerCase() === 'host') {
+              val = `127.0.0.1:${active.port}`;
+            }
+            headerLines.push(`${key}: ${val}`);
+          }
+          upstream.write(headerLines.join('\r\n') + '\r\n\r\n');
+          if (head && head.length > 0) upstream.write(head);
+          upstream.pipe(socket);
+          socket.pipe(upstream);
+        });
+
+        upstream.on('error', () => {
+          try { socket.destroy(); } catch {}
+        });
+        socket.on('error', () => {
+          try { upstream.destroy(); } catch {}
+        });
+      } catch {
+        try { socket.destroy(); } catch {}
+      }
+    });
 
     console.log(`===============================================`);
     console.log(` CoderHarbor API Server running on port ${config.port}`);
