@@ -1,3 +1,133 @@
+import os from 'os';
+import { spawn } from 'child_process';
+import { getSystemPythonCommand } from './pythonEnvService.js';
+
+/**
+ * Create an in-memory SQLite DB adapter supporting Node 22+ (node:sqlite)
+ * and Node 20 (via persistent Python 3 sqlite3 standard library worker).
+ */
+export const createInMemorySqlDb = async (forcePython = false) => {
+  if (!forcePython) {
+    try {
+      const { DatabaseSync } = await import('node:sqlite');
+      const db = new DatabaseSync(':memory:');
+      return {
+        all: async (sql) => db.prepare(sql).all(),
+        run: async (sql) => {
+          const info = db.prepare(sql).run();
+          return { changes: info?.changes ?? 0 };
+        },
+        exec: async (sql) => {
+          db.exec(sql);
+        },
+        close: async () => {
+          db.close();
+        },
+      };
+    } catch (_) {}
+  }
+
+  const pyCmd = (await getSystemPythonCommand()) || 'python3';
+  const pyScript = [
+    'import json, sqlite3, sys',
+    'conn = sqlite3.connect(":memory:")',
+    'conn.row_factory = sqlite3.Row',
+    'for line in sys.stdin:',
+    '    line = line.strip()',
+    '    if not line: continue',
+    '    try:',
+    '        req = json.loads(line)',
+    '        op = req.get("op")',
+    '        sql = req.get("sql", "")',
+    '        if op == "close": break',
+    '        elif op == "all":',
+    '            cur = conn.execute(sql)',
+    '            rows = [dict(r) for r in cur.fetchall()]',
+    '            sys.stdout.write(json.dumps({"ok": True, "rows": rows}) + "\\n")',
+    '        elif op == "run":',
+    '            cur = conn.execute(sql)',
+    '            conn.commit()',
+    '            sys.stdout.write(json.dumps({"ok": True, "changes": cur.rowcount if cur.rowcount != -1 else 0}) + "\\n")',
+    '        else:',
+    '            conn.executescript(sql)',
+    '            sys.stdout.write(json.dumps({"ok": True}) + "\\n")',
+    '    except Exception as e:',
+    '        sys.stdout.write(json.dumps({"ok": False, "error": str(e)}) + "\\n")',
+    '    sys.stdout.flush()',
+    'conn.close()',
+  ].join('\n');
+
+  const child = spawn(pyCmd, ['-u', '-c', pyScript], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    env: {
+      PATH: process.env.PATH || '',
+      SYSTEMROOT: process.env.SYSTEMROOT || '',
+      TEMP: process.env.TEMP || os.tmpdir(),
+      TMP: process.env.TMP || os.tmpdir(),
+      PYTHONIOENCODING: 'utf-8',
+      PYTHONUTF8: '1',
+    },
+  });
+
+  let stdoutBuf = '';
+  const pending = [];
+  let closed = false;
+
+  child.stdout.on('data', (chunk) => {
+    stdoutBuf += chunk.toString();
+    let idx;
+    while ((idx = stdoutBuf.indexOf('\n')) !== -1) {
+      const line = stdoutBuf.slice(0, idx).trim();
+      stdoutBuf = stdoutBuf.slice(idx + 1);
+      if (!line) continue;
+      const waiter = pending.shift();
+      if (waiter) {
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed.ok) waiter.resolve(parsed);
+          else waiter.reject(new Error(parsed.error || 'SQLite error'));
+        } catch (err) {
+          waiter.reject(err);
+        }
+      }
+    }
+  });
+
+  child.on('close', (code) => {
+    closed = true;
+    while (pending.length > 0) {
+      pending.shift().reject(new Error(`SQLite worker exited unexpectedly (code ${code})`));
+    }
+  });
+
+  const sendOp = (op, sql = '') =>
+    new Promise((resolve, reject) => {
+      if (closed) return reject(new Error('SQLite worker is closed.'));
+      pending.push({ resolve, reject });
+      child.stdin.write(JSON.stringify({ op, sql }) + '\n');
+    });
+
+  return {
+    all: async (sql) => (await sendOp('all', sql)).rows || [],
+    run: async (sql) => ({ changes: (await sendOp('run', sql)).changes ?? 0 }),
+    exec: async (sql) => {
+      await sendOp('exec', sql);
+    },
+    close: async () => {
+      if (!closed) {
+        try {
+          child.stdin.write(JSON.stringify({ op: 'close' }) + '\n');
+          child.stdin.end();
+        } catch {}
+        setTimeout(() => {
+          try { child.kill(); } catch {}
+        }, 200);
+      }
+    },
+  };
+};
+
 /**
  * Sandboxed In-Memory PL/SQL & SQL Execution Engine
  * Supports Oracle-style PL/SQL blocks (DECLARE / BEGIN / EXCEPTION / END),
@@ -354,16 +484,18 @@ const splitConcat = (expr) => splitTopLevelArgs(expr, '||');
 /**
  * Evaluate a PL/SQL expression given current variable scope & routines
  */
-const evalPlsqlExpr = (exprRaw, ctx) => {
+const evalPlsqlExpr = async (exprRaw, ctx) => {
   const expr = String(exprRaw || '').trim();
   if (!expr) return null;
 
   const concatParts = splitConcat(expr);
   if (concatParts.length > 1) {
-    return concatParts.map((p) => {
-      const v = evalPlsqlExpr(p, ctx);
-      return v === null || v === undefined ? '' : String(v);
-    }).join('');
+    const resolvedParts = [];
+    for (const p of concatParts) {
+      const v = await evalPlsqlExpr(p, ctx);
+      resolvedParts.push(v === null || v === undefined ? '' : String(v));
+    }
+    return resolvedParts.join('');
   }
 
   // String literal
@@ -408,7 +540,10 @@ const evalPlsqlExpr = (exprRaw, ctx) => {
   if (fnMatch) {
     const fnName = fnMatch[1].toUpperCase();
     const rawArgs = fnMatch[2].trim() ? splitTopLevelArgs(fnMatch[2], ',') : [];
-    const args = rawArgs.map((a) => evalPlsqlExpr(a, ctx));
+    const args = [];
+    for (const a of rawArgs) {
+      args.push(await evalPlsqlExpr(a, ctx));
+    }
 
     if (fnName === 'UPPER') return String(args[0] ?? '').toUpperCase();
     if (fnName === 'LOWER') return String(args[0] ?? '').toLowerCase();
@@ -433,7 +568,7 @@ const evalPlsqlExpr = (exprRaw, ctx) => {
     // User-defined function
     const routine = ctx.routines[fnName.toLowerCase()];
     if (routine && routine.kind === 'FUNCTION') {
-      return invokeRoutine(routine, args, ctx);
+      return await invokeRoutine(routine, args, ctx);
     }
   }
 
@@ -479,7 +614,7 @@ const evalPlsqlExpr = (exprRaw, ctx) => {
       else if (upper === 'IS NOT NULL') jsExpr += '!= null';
       else if (upper === 'MOD') jsExpr += '%';
       else {
-        const val = evalPlsqlExpr(token, ctx);
+        const val = await evalPlsqlExpr(token, ctx);
         jsExpr += JSON.stringify(val);
       }
       i += token.length;
@@ -569,7 +704,7 @@ const bindPlsqlVarsToSql = (sql, ctx) => {
   return normalizeSqlForSqlite(out);
 };
 
-const parseDeclarations = (declText, ctx) => {
+const parseDeclarations = async (declText, ctx) => {
   const decls = splitBodyStatements(declText);
   for (const d of decls) {
     const curMatch = d.match(/^CURSOR\s+([A-Za-z_][A-Za-z0-9_$]*)\s+IS\s+([\s\S]+)$/i);
@@ -588,7 +723,7 @@ const parseDeclarations = (declText, ctx) => {
     if (varMatch) {
       const name = varMatch[1].toLowerCase();
       const initExpr = (varMatch[2] || varMatch[3] || '').trim();
-      ctx.vars[name] = initExpr ? evalPlsqlExpr(initExpr, ctx) : null;
+      ctx.vars[name] = initExpr ? await evalPlsqlExpr(initExpr, ctx) : null;
     }
   }
 };
@@ -629,7 +764,7 @@ const splitBeginAndException = (beginBody) => {
   return { execPart: beginBody.trim(), excPart: '' };
 };
 
-const invokeRoutine = (routine, argValues, parentCtx) => {
+const invokeRoutine = async (routine, argValues, parentCtx) => {
   const childCtx = {
     db: parentCtx.db,
     outputs: parentCtx.outputs,
@@ -647,11 +782,11 @@ const invokeRoutine = (routine, argValues, parentCtx) => {
   });
 
   if (routine.declSection) {
-    parseDeclarations(routine.declSection, childCtx);
+    await parseDeclarations(routine.declSection, childCtx);
   }
 
   try {
-    execBlockBody(routine.bodySection, childCtx);
+    await execBlockBody(routine.bodySection, childCtx);
   } catch (sig) {
     if (sig && sig.signal === 'RETURN') {
       return sig.value;
@@ -661,7 +796,7 @@ const invokeRoutine = (routine, argValues, parentCtx) => {
   return null;
 };
 
-const execStatementList = (stmts, ctx) => {
+const execStatementList = async (stmts, ctx) => {
   for (const stmt of stmts) {
     if (++ctx.iterations.count > 50000) {
       throw new Error('Execution aborted: maximum loop iteration limit (50,000) exceeded.');
@@ -673,7 +808,7 @@ const execStatementList = (stmts, ctx) => {
     // DBMS_OUTPUT.PUT_LINE(...) / DBMS_OUTPUT.PUT(...)
     const dbmsMatch = trimmed.match(/^DBMS_OUTPUT\.(PUT_LINE|PUT)\s*\(([\s\S]+)\)$/i);
     if (dbmsMatch) {
-      const val = evalPlsqlExpr(dbmsMatch[2], ctx);
+      const val = await evalPlsqlExpr(dbmsMatch[2], ctx);
       const text = val === null || val === undefined ? '' : String(val);
       if (dbmsMatch[1].toUpperCase() === 'PUT_LINE') {
         ctx.outputs.push(ctx.lineBuffer + text);
@@ -689,7 +824,9 @@ const execStatementList = (stmts, ctx) => {
     if (noticeMatch) {
       let msg = noticeMatch[1];
       if (noticeMatch[2]) {
-        const args = splitTopLevelArgs(noticeMatch[2], ',').map((a) => evalPlsqlExpr(a, ctx));
+        const rawArgs = splitTopLevelArgs(noticeMatch[2], ',');
+        const args = [];
+        for (const a of rawArgs) args.push(await evalPlsqlExpr(a, ctx));
         let idx = 0;
         msg = msg.replace(/%/g, () => (args[idx] !== undefined ? String(args[idx++]) : '%'));
       }
@@ -700,22 +837,22 @@ const execStatementList = (stmts, ctx) => {
     // RAISE_APPLICATION_ERROR(-20001, 'message')
     const raeMatch = trimmed.match(/^RAISE_APPLICATION_ERROR\s*\(\s*([^,]+)\s*,\s*([\s\S]+)\)$/i);
     if (raeMatch) {
-      const code = evalPlsqlExpr(raeMatch[1], ctx);
-      const msg = evalPlsqlExpr(raeMatch[2], ctx);
+      const code = await evalPlsqlExpr(raeMatch[1], ctx);
+      const msg = await evalPlsqlExpr(raeMatch[2], ctx);
       throw Object.assign(new Error(`ORA${code}: ${msg}`), { plsqlType: 'USER_DEFINED' });
     }
 
     // RETURN [expr]
     const retMatch = trimmed.match(/^RETURN(?:\s+([\s\S]+))?$/i);
     if (retMatch) {
-      const val = retMatch[1] ? evalPlsqlExpr(retMatch[1], ctx) : null;
+      const val = retMatch[1] ? await evalPlsqlExpr(retMatch[1], ctx) : null;
       throw { signal: 'RETURN', value: val };
     }
 
     // EXIT [WHEN cond]
     const exitMatch = trimmed.match(/^EXIT(?:\s+WHEN\s+([\s\S]+))?$/i);
     if (exitMatch) {
-      if (!exitMatch[1] || evalPlsqlExpr(exitMatch[1], ctx)) {
+      if (!exitMatch[1] || (await evalPlsqlExpr(exitMatch[1], ctx))) {
         throw { signal: 'EXIT' };
       }
       continue;
@@ -727,7 +864,7 @@ const execStatementList = (stmts, ctx) => {
       const cur = ctx.cursors[openMatch[1].toLowerCase()];
       if (!cur) throw new Error(`Cursor '${openMatch[1]}' is not declared.`);
       const boundSql = bindPlsqlVarsToSql(cur.sql, ctx);
-      cur.rows = ctx.db.prepare(boundSql).all();
+      cur.rows = await ctx.db.all(boundSql);
       cur.index = 0;
       cur.opened = true;
       cur.notFound = cur.rows.length === 0;
@@ -765,7 +902,7 @@ const execStatementList = (stmts, ctx) => {
 
     // IF ... THEN ... ELSIF ... ELSE ... END IF
     if (/^IF\b/i.test(trimmed)) {
-      execIfStatement(trimmed, ctx);
+      await execIfStatement(trimmed, ctx);
       continue;
     }
 
@@ -774,20 +911,20 @@ const execStatementList = (stmts, ctx) => {
     if (forRangeMatch) {
       const loopVar = forRangeMatch[1].toLowerCase();
       const reverse = Boolean(forRangeMatch[2]);
-      const startVal = Number(evalPlsqlExpr(forRangeMatch[3], ctx));
-      const endVal = Number(evalPlsqlExpr(forRangeMatch[4], ctx));
+      const startVal = Number(await evalPlsqlExpr(forRangeMatch[3], ctx));
+      const endVal = Number(await evalPlsqlExpr(forRangeMatch[4], ctx));
       const innerStmts = splitBodyStatements(forRangeMatch[5]);
       const prevVal = ctx.vars[loopVar];
       try {
         if (!reverse) {
           for (let v = startVal; v <= endVal; v++) {
             ctx.vars[loopVar] = v;
-            execStatementList(innerStmts, ctx);
+            await execStatementList(innerStmts, ctx);
           }
         } else {
           for (let v = endVal; v >= startVal; v--) {
             ctx.vars[loopVar] = v;
-            execStatementList(innerStmts, ctx);
+            await execStatementList(innerStmts, ctx);
           }
         }
       } catch (sig) {
@@ -807,12 +944,12 @@ const execStatementList = (stmts, ctx) => {
       const innerStmts = splitBodyStatements(forQueryMatch[3]);
       let sql = source.startsWith('(') ? source.slice(1, -1).trim() : ctx.cursors[source.toLowerCase()]?.sql;
       if (!sql) throw new Error(`Invalid cursor or query in FOR loop: ${source}`);
-      const rows = ctx.db.prepare(bindPlsqlVarsToSql(sql, ctx)).all();
+      const rows = await ctx.db.all(bindPlsqlVarsToSql(sql, ctx));
       const prevVal = ctx.vars[recVar];
       try {
         for (const row of rows) {
           ctx.vars[recVar] = row;
-          execStatementList(innerStmts, ctx);
+          await execStatementList(innerStmts, ctx);
         }
       } catch (sig) {
         if (!sig || sig.signal !== 'EXIT') throw sig;
@@ -828,8 +965,8 @@ const execStatementList = (stmts, ctx) => {
     if (whileMatch) {
       const innerStmts = splitBodyStatements(whileMatch[2]);
       try {
-        while (evalPlsqlExpr(whileMatch[1], ctx)) {
-          execStatementList(innerStmts, ctx);
+        while (await evalPlsqlExpr(whileMatch[1], ctx)) {
+          await execStatementList(innerStmts, ctx);
         }
       } catch (sig) {
         if (!sig || sig.signal !== 'EXIT') throw sig;
@@ -843,7 +980,7 @@ const execStatementList = (stmts, ctx) => {
       const innerStmts = splitBodyStatements(loopMatch[1]);
       try {
         while (true) {
-          execStatementList(innerStmts, ctx);
+          await execStatementList(innerStmts, ctx);
         }
       } catch (sig) {
         if (!sig || sig.signal !== 'EXIT') throw sig;
@@ -853,14 +990,14 @@ const execStatementList = (stmts, ctx) => {
 
     // Nested DECLARE/BEGIN block
     if (/^(?:DECLARE|BEGIN)\b/i.test(trimmed)) {
-      execAnonBlock(trimmed, ctx);
+      await execAnonBlock(trimmed, ctx);
       continue;
     }
 
     // Assignment: v_x := expr
     const assignMatch = trimmed.match(/^([A-Za-z_][A-Za-z0-9_$]*)\s*:=\s*([\s\S]+)$/);
     if (assignMatch) {
-      ctx.vars[assignMatch[1].toLowerCase()] = evalPlsqlExpr(assignMatch[2], ctx);
+      ctx.vars[assignMatch[1].toLowerCase()] = await evalPlsqlExpr(assignMatch[2], ctx);
       continue;
     }
 
@@ -871,7 +1008,7 @@ const execStatementList = (stmts, ctx) => {
       const targetVars = selectIntoMatch[2].split(',').map((v) => v.trim().toLowerCase());
       const fromClause = selectIntoMatch[3].trim();
       const querySql = bindPlsqlVarsToSql(`SELECT ${selectCols} ${fromClause}`, ctx);
-      const rows = ctx.db.prepare(querySql).all();
+      const rows = await ctx.db.all(querySql);
       if (rows.length === 0) {
         throw Object.assign(new Error('ORA-01403: no data found'), { plsqlType: 'NO_DATA_FOUND' });
       }
@@ -890,24 +1027,24 @@ const execStatementList = (stmts, ctx) => {
     const procCallMatch = trimmed.match(/^([A-Za-z_][A-Za-z0-9_$]*)(?:\s*\(([\s\S]*)\))?$/);
     if (procCallMatch && ctx.routines[procCallMatch[1].toLowerCase()]) {
       const routine = ctx.routines[procCallMatch[1].toLowerCase()];
-      const args = procCallMatch[2]?.trim()
-        ? splitTopLevelArgs(procCallMatch[2], ',').map((a) => evalPlsqlExpr(a, ctx))
-        : [];
-      invokeRoutine(routine, args, ctx);
+      const rawArgs = procCallMatch[2]?.trim() ? splitTopLevelArgs(procCallMatch[2], ',') : [];
+      const args = [];
+      for (const a of rawArgs) args.push(await evalPlsqlExpr(a, ctx));
+      await invokeRoutine(routine, args, ctx);
       continue;
     }
 
     // SQL DML inside PL/SQL block (INSERT, UPDATE, DELETE)
     if (/^(?:INSERT|UPDATE|DELETE|CREATE|DROP|ALTER)\b/i.test(trimmed)) {
       const sql = bindPlsqlVarsToSql(trimmed, ctx);
-      const info = ctx.db.prepare(sql).run();
+      const info = await ctx.db.run(sql);
       ctx.lastRowCount = info?.changes ?? 0;
       continue;
     }
   }
 };
 
-const execIfStatement = (ifText, ctx) => {
+const execIfStatement = async (ifText, ctx) => {
   // Parse top-level IF cond THEN ... (ELSIF cond THEN ...)* (ELSE ...)? END IF
   const body = ifText.replace(/^IF\s+/i, '').replace(/\bEND\s+IF\s*;?$/i, '').trim();
   const branches = [];
@@ -959,17 +1096,17 @@ const execIfStatement = (ifText, ctx) => {
   }
 
   for (const br of branches) {
-    if (br.cond === null || evalPlsqlExpr(br.cond, ctx)) {
-      execStatementList(splitBodyStatements(br.code), ctx);
+    if (br.cond === null || (await evalPlsqlExpr(br.cond, ctx))) {
+      await execStatementList(splitBodyStatements(br.code), ctx);
       return;
     }
   }
 };
 
-const execBlockBody = (beginBody, ctx) => {
+const execBlockBody = async (beginBody, ctx) => {
   const { execPart, excPart } = splitBeginAndException(beginBody);
   try {
-    execStatementList(splitBodyStatements(execPart), ctx);
+    await execStatementList(splitBodyStatements(execPart), ctx);
   } catch (err) {
     if (err && (err.signal === 'RETURN' || err.signal === 'EXIT')) throw err;
     if (!excPart) throw err;
@@ -982,7 +1119,7 @@ const execBlockBody = (beginBody, ctx) => {
     while ((m = whenRegex.exec(excPart)) !== null) {
       const types = m[1].toUpperCase().split(/\s+OR\s+/).map((t) => t.trim());
       if (types.includes('OTHERS') || (err.plsqlType && types.includes(err.plsqlType))) {
-        execStatementList(splitBodyStatements(m[2]), ctx);
+        await execStatementList(splitBodyStatements(m[2]), ctx);
         matched = true;
         break;
       }
@@ -991,17 +1128,17 @@ const execBlockBody = (beginBody, ctx) => {
   }
 };
 
-const execAnonBlock = (blockText, ctx) => {
+const execAnonBlock = async (blockText, ctx) => {
   let text = blockText.replace(/\s*\/\s*$/, '').trim();
   const declMatch = text.match(/^DECLARE\b([\s\S]*?)\bBEGIN\b([\s\S]*)\bEND\s*(?:[A-Za-z_][A-Za-z0-9_$]*)?\s*;?$/i);
   if (declMatch) {
-    parseDeclarations(declMatch[1].trim(), ctx);
-    execBlockBody(declMatch[2].trim(), ctx);
+    await parseDeclarations(declMatch[1].trim(), ctx);
+    await execBlockBody(declMatch[2].trim(), ctx);
     return;
   }
   const beginMatch = text.match(/^BEGIN\b([\s\S]*)\bEND\s*(?:[A-Za-z_][A-Za-z0-9_$]*)?\s*;?$/i);
   if (beginMatch) {
-    execBlockBody(beginMatch[1].trim(), ctx);
+    await execBlockBody(beginMatch[1].trim(), ctx);
   }
 };
 
@@ -1032,14 +1169,13 @@ const registerRoutine = (routineText, ctx) => {
 /**
  * Execute PL/SQL + SQL script in an isolated in-memory database
  */
-export const executePlsql = async (code = '', timeoutMs = 10000) => {
+export const executePlsql = async (code = '', timeoutMs = 10000, { forcePython = false } = {}) => {
   const startTime = Date.now();
   let db = null;
   try {
-    const { DatabaseSync } = await import('node:sqlite');
-    db = new DatabaseSync(':memory:');
+    db = await createInMemorySqlDb(forcePython);
     // Provide Oracle DUAL table automatically
-    db.exec('CREATE TABLE IF NOT EXISTS DUAL (DUMMY TEXT); INSERT INTO DUAL VALUES (\'X\');');
+    await db.exec("CREATE TABLE IF NOT EXISTS DUAL (DUMMY TEXT); INSERT INTO DUAL VALUES ('X');");
 
     const ctx = {
       db,
@@ -1063,7 +1199,7 @@ export const executePlsql = async (code = '', timeoutMs = 10000) => {
         const msg = registerRoutine(unit.text, ctx);
         ctx.outputs.push(msg);
       } else if (unit.type === 'plsql_block') {
-        execAnonBlock(unit.text, ctx);
+        await execAnonBlock(unit.text, ctx);
         if (ctx.lineBuffer) {
           ctx.outputs.push(ctx.lineBuffer);
           ctx.lineBuffer = '';
@@ -1071,7 +1207,7 @@ export const executePlsql = async (code = '', timeoutMs = 10000) => {
       } else if (unit.type === 'plsql_do') {
         const doMatch = unit.text.match(/\$\$([\s\S]*)\$\$/);
         if (doMatch) {
-          execAnonBlock(doMatch[1].trim(), ctx);
+          await execAnonBlock(doMatch[1].trim(), ctx);
           if (ctx.lineBuffer) {
             ctx.outputs.push(ctx.lineBuffer);
             ctx.lineBuffer = '';
@@ -1079,7 +1215,7 @@ export const executePlsql = async (code = '', timeoutMs = 10000) => {
         }
       } else if (unit.type === 'plsql_exec') {
         const callExpr = unit.text.replace(/^(?:EXEC|EXECUTE|CALL)\s+/i, '').trim();
-        execStatementList([callExpr], ctx);
+        await execStatementList([callExpr], ctx);
         if (ctx.lineBuffer) {
           ctx.outputs.push(ctx.lineBuffer);
           ctx.lineBuffer = '';
@@ -1087,7 +1223,7 @@ export const executePlsql = async (code = '', timeoutMs = 10000) => {
       } else if (unit.type === 'sql') {
         const stmt = normalizeSqlForSqlite(unit.text);
         if (/^\s*(SELECT|PRAGMA|EXPLAIN|WITH)\b/i.test(stmt)) {
-          const results = db.prepare(stmt).all();
+          const results = await db.all(stmt);
           if (results && results.length > 0) {
             const headers = Object.keys(results[0]);
             const headerLine = headers.join(' | ');
@@ -1102,7 +1238,7 @@ export const executePlsql = async (code = '', timeoutMs = 10000) => {
             ctx.outputs.push(`Query: ${unit.text}\n(0 rows returned)\n`);
           }
         } else {
-          db.exec(stmt);
+          await db.exec(stmt);
           ctx.outputs.push(`Statement executed successfully: ${unit.text.slice(0, 60)}${unit.text.length > 60 ? '...' : ''}`);
         }
       }
@@ -1134,7 +1270,7 @@ export const executePlsql = async (code = '', timeoutMs = 10000) => {
     };
   } finally {
     try {
-      db?.close();
+      await db?.close();
     } catch (_) {}
   }
 };

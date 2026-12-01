@@ -14,11 +14,192 @@ if (!fs.existsSync(TEMP_EXEC_DIR)) {
 }
 
 /**
- * Execute SQL code using Node's built-in SQLite or Python sqlite3
+ * Split SQL script into individual statements respecting string literals and comments
+ */
+const stripSqlComments = (sql) => {
+  let out = '';
+  let i = 0;
+  let inStr = false;
+  while (i < sql.length) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+    if (inStr) {
+      out += ch;
+      if (ch === "'" && next === "'") { out += next; i += 2; continue; }
+      if (ch === "'") inStr = false;
+      i++;
+      continue;
+    }
+    if (ch === "'") { inStr = true; out += ch; i++; continue; }
+    if (ch === '-' && next === '-') {
+      while (i < sql.length && sql[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+};
+
+const splitSqlStatements = (sqlCode) => {
+  const clean = stripSqlComments(String(sqlCode || ''));
+  const stmts = [];
+  let cur = '';
+  let inStr = false;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (inStr) {
+      cur += ch;
+      if (ch === "'" && clean[i + 1] === "'") { cur += clean[i + 1]; i++; continue; }
+      if (ch === "'") inStr = false;
+      continue;
+    }
+    if (ch === "'") { inStr = true; cur += ch; continue; }
+    if (ch === ';') {
+      if (cur.trim()) stmts.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) stmts.push(cur.trim());
+  return stmts;
+};
+
+const normalizeSqlStmt = (stmt) => {
+  let s = stmt.trim();
+  // Common MySQL / PostgreSQL / Oracle DDL compatibility for SQLite
+  s = s.replace(/\bINT(?:EGER)?\s+(?:PRIMARY\s+KEY\s+)?AUTO_INCREMENT\b/gi, 'INTEGER PRIMARY KEY AUTOINCREMENT');
+  s = s.replace(/\bSERIAL\s+PRIMARY\s+KEY\b/gi, 'INTEGER PRIMARY KEY AUTOINCREMENT');
+  s = s.replace(/\bSERIAL\b/gi, 'INTEGER');
+  s = s.replace(/\bAUTO_INCREMENT\b/gi, 'AUTOINCREMENT');
+  s = s.replace(/\bVARCHAR2\s*\(\s*\d+\s*\)/gi, 'TEXT');
+  s = s.replace(/\bNVARCHAR2\s*\(\s*\d+\s*\)/gi, 'TEXT');
+  s = s.replace(/\bNUMBER\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\)/gi, 'REAL');
+  s = s.replace(/\bNUMBER\b/gi, 'REAL');
+  s = s.replace(/\bNOW\s*\(\s*\)/gi, "datetime('now')");
+  s = s.replace(/\bSYSDATE\b/gi, "datetime('now')");
+  s = s.replace(/\bNVL\s*\(/gi, 'IFNULL(');
+  return s;
+};
+
+const formatSqlRowsTable = (stmt, results) => {
+  if (results && results.length > 0) {
+    const headers = Object.keys(results[0]);
+    const headerLine = headers.join(' | ');
+    const sepLine = headers.map((h) => '-'.repeat(Math.max(h.length, 6))).join('-+-');
+    const rowLines = results.map((row) =>
+      headers.map((h) => String(row[h] !== null && row[h] !== undefined ? row[h] : 'NULL')).join(' | ')
+    );
+    return `Query: ${stmt}\n${headerLine}\n${sepLine}\n${rowLines.join('\n')}\n(${results.length} rows returned)\n`;
+  }
+  return `Query: ${stmt}\n(0 rows returned)\n`;
+};
+
+const executeSqlViaPython = async (statements, timeoutMs = 8000) => {
+  const startTime = Date.now();
+  const pyCmd = await getPythonCommand();
+  const execId = `sql_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+  const workDir = path.join(TEMP_EXEC_DIR, execId);
+  fs.mkdirSync(workDir, { recursive: true });
+
+  try {
+    const runnerPath = path.join(workDir, '_run_sql.py');
+    const payloadPath = path.join(workDir, '_stmts.json');
+    fs.writeFileSync(payloadPath, JSON.stringify(statements), 'utf8');
+    fs.writeFileSync(
+      runnerPath,
+      [
+        'import json, re, sqlite3, sys',
+        'conn = sqlite3.connect(":memory:")',
+        'conn.row_factory = sqlite3.Row',
+        'with open("_stmts.json", "r", encoding="utf-8") as f:',
+        '    stmts = json.load(f)',
+        'outputs = []',
+        'try:',
+        '    for stmt in stmts:',
+        '        if re.match(r"^\\s*(CREATE\\s+DATABASE|DROP\\s+DATABASE|USE\\s+)", stmt, re.I):',
+        '            outputs.append(f"Statement acknowledged (in-memory DB): {stmt[:60]}")',
+        '            continue',
+        '        if re.match(r"^\\s*(SELECT|PRAGMA|EXPLAIN|WITH)\\b", stmt, re.I):',
+        '            cur = conn.execute(stmt)',
+        '            rows = [dict(r) for r in cur.fetchall()]',
+        '            if rows:',
+        '                headers = list(rows[0].keys())',
+        '                hline = " | ".join(headers)',
+        '                sline = "-+-".join("-" * max(len(h), 6) for h in headers)',
+        '                rlines = [" | ".join("NULL" if r[h] is None else str(r[h]) for h in headers) for r in rows]',
+        '                outputs.append(f"Query: {stmt}\\n{hline}\\n{sline}\\n" + "\\n".join(rlines) + f"\\n({len(rows)} rows returned)\\n")',
+        '            else:',
+        '                outputs.append(f"Query: {stmt}\\n(0 rows returned)\\n")',
+        '        else:',
+        '            conn.executescript(stmt + ";")',
+        '            short = stmt[:60] + ("..." if len(stmt) > 60 else "")',
+        '            outputs.append(f"Statement executed successfully: {short}")',
+        '    print("\\n".join(outputs))',
+        'except Exception as e:',
+        '    sys.stderr.write(f"SQL Execution Error: {e}\\n")',
+        '    sys.exit(1)',
+        'finally:',
+        '    conn.close()',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const res = await runIsolatedProcess({
+      command: `${pyCmd} -u _run_sql.py`,
+      cwd: workDir,
+      timeoutMs,
+    });
+    const elapsed = Date.now() - startTime;
+    if (!res.success) {
+      return {
+        success: false,
+        stdout: '',
+        stderr: res.stderr || 'SQL Execution Error: Failed to execute SQL.',
+        executionTimeMs: elapsed,
+        exitCode: res.exitCode || 1,
+      };
+    }
+    const text = (res.stdout || '').trim();
+    return {
+      success: true,
+      stdout: (text ? text + '\n\n' : '') + `Process completed in ${elapsed}ms.`,
+      stderr: '',
+      executionTimeMs: elapsed,
+      exitCode: 0,
+    };
+  } finally {
+    try { fs.rmSync(workDir, { recursive: true, force: true }); } catch {}
+  }
+};
+
+/**
+ * Execute SQL code using Node's built-in SQLite (Node 22+) or Python sqlite3 fallback (Node 20)
  */
 const executeSql = async (sqlCode, timeoutMs = 8000) => {
   const startTime = Date.now();
   try {
+    const rawStatements = splitSqlStatements(sqlCode);
+    const statements = rawStatements.map(normalizeSqlStmt).filter(Boolean);
+
+    if (statements.length === 0) {
+      const elapsed = Date.now() - startTime;
+      return {
+        success: true,
+        stdout: `No executable SQL statements found.\n\nProcess completed in ${elapsed}ms.`,
+        stderr: '',
+        executionTimeMs: elapsed,
+        exitCode: 0,
+      };
+    }
+
     let DatabaseSync = null;
     try {
       const sqliteModule = await import('node:sqlite');
@@ -27,31 +208,19 @@ const executeSql = async (sqlCode, timeoutMs = 8000) => {
 
     if (DatabaseSync) {
       const db = new DatabaseSync(':memory:');
-      const statements = sqlCode
-        .split(';')
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0);
-
       const outputs = [];
       for (const stmt of statements) {
-        if (/^\s*(SELECT|PRAGMA|EXPLAIN)/i.test(stmt)) {
+        if (/^\s*(?:CREATE\s+DATABASE|DROP\s+DATABASE|USE\s+)/i.test(stmt)) {
+          outputs.push(`Statement acknowledged (in-memory DB): ${stmt.slice(0, 60)}`);
+          continue;
+        }
+        if (/^\s*(SELECT|PRAGMA|EXPLAIN|WITH)\b/i.test(stmt)) {
           const query = db.prepare(stmt);
           const results = query.all();
-          if (results && results.length > 0) {
-            // Format nicely as ascii table
-            const headers = Object.keys(results[0]);
-            const headerLine = headers.join(' | ');
-            const sepLine = headers.map((h) => '-'.repeat(Math.max(h.length, 6))).join('-+-');
-            const rowLines = results.map((row) =>
-              headers.map((h) => String(row[h] !== null && row[h] !== undefined ? row[h] : 'NULL')).join(' | ')
-            );
-            outputs.push(`Query: ${stmt}\n${headerLine}\n${sepLine}\n${rowLines.join('\n')}\n(${results.length} rows returned)\n`);
-          } else {
-            outputs.push(`Query: ${stmt}\n(0 rows returned)\n`);
-          }
+          outputs.push(formatSqlRowsTable(stmt, results));
         } else {
           db.exec(stmt);
-          outputs.push(`Statement executed successfully: ${stmt.slice(0, 50)}${stmt.length > 50 ? '...' : ''}`);
+          outputs.push(`Statement executed successfully: ${stmt.slice(0, 60)}${stmt.length > 60 ? '...' : ''}`);
         }
       }
 
@@ -65,6 +234,9 @@ const executeSql = async (sqlCode, timeoutMs = 8000) => {
         exitCode: 0,
       };
     }
+
+    // Fallback for Node < 22 (e.g. Node v20.15.1 on aaPanel): Python built-in sqlite3
+    return await executeSqlViaPython(statements, timeoutMs);
   } catch (err) {
     const elapsed = Date.now() - startTime;
     return {

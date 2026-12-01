@@ -115,7 +115,7 @@ const isDangerousCommand = (cmd) => {
   return blockedPatterns.some((re) => re.test(lower));
 };
 
-const createImmediateSession = ({ userId, workspaceDir, relCwd, venv, detectedLanguage, stdout = '', stderr = '', exitCode = 0, refreshDeps = false }) => {
+const createImmediateSession = ({ userId, workspaceDir, relCwd, venv, detectedLanguage, stdout = '', stderr = '', exitCode = 0, executionTimeMs = 0, refreshDeps = false }) => {
   const sessionId = `term_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
   const reqPath = path.join(workspaceDir, 'requirements.txt');
   const requirementsContent = refreshDeps && fs.existsSync(reqPath) ? fs.readFileSync(reqPath, 'utf8') : undefined;
@@ -136,7 +136,7 @@ const createImmediateSession = ({ userId, workspaceDir, relCwd, venv, detectedLa
   if (stderr) emitEvent(session, 'stderr', { text: stderr });
   emitEvent(session, 'exit', {
     exitCode,
-    executionTimeMs: 0,
+    executionTimeMs,
     cwd: relCwd,
     venv: { exists: venv.exists, name: venv.name },
     refreshDeps,
@@ -354,6 +354,7 @@ export const startInteractiveSession = async ({
         stdout: sqlRes.stdout,
         stderr: sqlRes.stderr,
         exitCode: sqlRes.exitCode ?? 0,
+        executionTimeMs: sqlRes.executionTimeMs ?? 0,
       });
     }
 
