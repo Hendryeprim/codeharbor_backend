@@ -68,6 +68,7 @@ import {
   deleteAdminTask,
   assignEmployeeSkills,
   getAdminSubmissions,
+  testAdminTaskProject,
   runAdminSubmissionCode,
   reviewTaskSubmission,
   getAdminSkillProgressDashboard,
@@ -175,7 +176,9 @@ router.post('/curriculum/skills', createAdminSkill);
 
 router.get('/curriculum/tasks', getAdminTasks);
 router.post('/curriculum/tasks', createAdminTask);
+router.post('/curriculum/tasks/test-run', testAdminTaskProject);
 router.post('/curriculum/tasks/clear-all', clearAllAdminTasks);
+router.post('/curriculum/tasks/:taskId/test-run', testAdminTaskProject);
 router.patch('/curriculum/tasks/:taskId', updateAdminTask);
 router.put('/curriculum/tasks/:taskId', updateAdminTask);
 router.delete('/curriculum/tasks/:taskId', deleteAdminTask);

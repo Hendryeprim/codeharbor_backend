@@ -965,6 +965,16 @@ export const submitTask = async (req, res, next) => {
       return res.status(403).json({ success: false, message: 'Skill not assigned to your account.' });
     }
 
+    const cleanGithubUrl = githubRepoUrl !== undefined ? (String(githubRepoUrl || '').trim() || null) : undefined;
+    const cleanCode = typeof submittedCode === 'string' ? submittedCode : '';
+
+    if (!cleanGithubUrl && !cleanCode.trim() && (!Array.isArray(projectFiles) || projectFiles.length === 0)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide your completed GitHub repository URL before submitting.',
+      });
+    }
+
     // Check existing submission or create new
     const existing = await prisma.skillTaskSubmission.findFirst({
       where: {
@@ -978,9 +988,9 @@ export const submitTask = async (req, res, next) => {
       submission = await prisma.skillTaskSubmission.update({
         where: { id: existing.id },
         data: {
-          submittedCode: submittedCode || existing.submittedCode,
+          submittedCode: cleanCode || existing.submittedCode || '',
           projectFiles: projectFiles ? projectFiles : existing.projectFiles,
-          githubRepoUrl: githubRepoUrl !== undefined ? githubRepoUrl : existing.githubRepoUrl,
+          githubRepoUrl: cleanGithubUrl !== undefined ? cleanGithubUrl : existing.githubRepoUrl,
           executionOutput: executionOutput || existing.executionOutput,
           status: 'PENDING_REVIEW',
           adminComment: null, // Reset comment for re-review
@@ -992,9 +1002,9 @@ export const submitTask = async (req, res, next) => {
         data: {
           taskId,
           employeeProfileId: profile.id,
-          submittedCode: submittedCode || '',
+          submittedCode: cleanCode,
           projectFiles: projectFiles ? projectFiles : null,
-          githubRepoUrl: githubRepoUrl || null,
+          githubRepoUrl: cleanGithubUrl || null,
           executionOutput: executionOutput || '',
           status: 'PENDING_REVIEW',
         },
@@ -1003,14 +1013,15 @@ export const submitTask = async (req, res, next) => {
 
     // Notify administrators
     const admins = await prisma.user.findMany({ where: { role: 'ADMIN' }, select: { id: true } });
+    const repoNote = submission.githubRepoUrl ? ` GitHub: ${submission.githubRepoUrl}` : '';
     for (const adm of admins) {
       await prisma.notification.create({
         data: {
           userId: adm.id,
           title: `Task Submitted: ${task.title}`,
-          message: `${req.user.name} submitted task "${task.title}" (${task.skill.name} - ${task.level}) for review.`,
+          message: `${req.user.name} submitted task "${task.title}" (${task.skill.name} - ${task.level}) for review.${repoNote}`,
           type: 'TASK_SUBMITTED',
-          link: `/admin/tasks/submissions?status=PENDING_REVIEW`,
+          link: `/admin/task-submissions`,
         },
       });
     }
@@ -1551,8 +1562,129 @@ export const getAdminSubmissions = async (req, res, next) => {
   }
 };
 
+const pickTaskEntryFile = (filesList = []) => {
+  const preferredNames = [
+    'main.py', 'app.py', 'generate_pbip.py', 'analysis.py', 'eda.py', 'agent.py', 'index.py', 'solution.py',
+    'main.ipynb', 'analysis.ipynb', 'Main.java', 'main.sql', 'queries.sql', 'solution.sql', 'main.pls',
+  ];
+  const picked =
+    preferredNames
+      .map((n) => filesList.find((f) => (f.filename || f.path || '').toLowerCase() === n.toLowerCase()))
+      .find(Boolean) ||
+    filesList.find((f) =>
+      /\.(py|ipynb|java|sql|pls|plsql|js|xlsx|xlsm|xls|csv|pbix|pbit|pbip|bim|tmdl|dax|pq)$/i.test(f.filename || f.path || '')
+    ) ||
+    filesList[0];
+  return picked?.filename || picked?.path || 'main.py';
+};
+
+const runRepoOrFilesForAdmin = async ({ githubRepoUrl, githubBranch = 'main', projectFiles, submittedCode, skillSlug, timeoutMs = 15000, pythonBin = null }) => {
+  let filesToRun = Array.isArray(projectFiles) && projectFiles.length > 0 ? projectFiles : null;
+
+  if (!filesToRun && githubRepoUrl && githubRepoUrl.trim()) {
+    const fetched = await fetchGithubRepoFiles(githubRepoUrl.trim(), githubBranch || 'main');
+    if (fetched?.files?.length > 0) {
+      filesToRun = fetched.files.map((f) => ({
+        filename: f.path || f.filename,
+        content: f.content ?? '',
+        ...(f.isBinary ? { isBinary: true, contentBase64: f.contentBase64 } : {}),
+      }));
+    }
+  }
+
+  if (filesToRun && filesToRun.length > 0) {
+    const entryFile = pickTaskEntryFile(filesToRun);
+    const result = await executeMultiFileProject({
+      skillSlug: skillSlug || 'python',
+      files: filesToRun,
+      entryFile,
+      timeoutMs,
+      pythonBin,
+    });
+    return {
+      ...result,
+      entryFile,
+      filesCount: filesToRun.length,
+    };
+  }
+
+  if (submittedCode && submittedCode.trim()) {
+    const result = await executeCodeSnippet({
+      language: skillSlug || 'python',
+      code: submittedCode,
+      timeoutMs,
+      pythonBin,
+    });
+    return {
+      ...result,
+      entryFile: 'snippet',
+      filesCount: 1,
+    };
+  }
+
+  return {
+    success: false,
+    stdout: '',
+    stderr: githubRepoUrl
+      ? `Could not fetch runnable source files from GitHub repository: ${githubRepoUrl}`
+      : 'No GitHub repository URL or source code provided to run.',
+    executionTimeMs: 0,
+    exitCode: 1,
+    entryFile: null,
+    filesCount: 0,
+  };
+};
+
 /**
- * Admin: Run submitted code to verify output
+ * Admin: Test / verify whether any task GitHub repo or starter code runs cleanly
+ */
+export const testAdminTaskProject = async (req, res, next) => {
+  try {
+    const { taskId } = req.params;
+    let { githubRepoUrl, githubBranch, initialCode, skillSlug } = req.body || {};
+
+    if (taskId) {
+      const task = await prisma.skillTask.findUnique({
+        where: { id: taskId },
+        include: { skill: true },
+      });
+      if (!task) {
+        return res.status(404).json({ success: false, message: 'Task not found.' });
+      }
+      githubRepoUrl = githubRepoUrl || task.githubRepoUrl;
+      githubBranch = githubBranch || task.githubBranch || 'main';
+      initialCode = initialCode || task.initialCode;
+      skillSlug = skillSlug || task.skill?.slug || 'python';
+    }
+
+    const isGenAiSkill = (skillSlug || '').toLowerCase().includes('gen');
+    const result = await runRepoOrFilesForAdmin({
+      githubRepoUrl,
+      githubBranch,
+      submittedCode: initialCode,
+      skillSlug: skillSlug || 'python',
+      timeoutMs: isGenAiSkill ? 25000 : 15000,
+    });
+
+    res.status(200).json({
+      success: true,
+      executionSuccess: result.success ?? (result.exitCode ?? 1) === 0,
+      stdout: result.stdout || '',
+      stderr: result.stderr || '',
+      executionTimeMs: result.executionTimeMs ?? 0,
+      exitCode: result.exitCode ?? 0,
+      detectedLanguage: result.detectedLanguage || skillSlug || 'Python',
+      entryFile: result.entryFile,
+      filesCount: result.filesCount,
+      visualReport: result.visualReport || null,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Admin: Run submitted code or GitHub repository to verify output
  */
 export const runAdminSubmissionCode = async (req, res, next) => {
   try {
@@ -1580,42 +1712,26 @@ export const runAdminSubmissionCode = async (req, res, next) => {
       }
     }
 
-    let result;
-    if (Array.isArray(sub.projectFiles) && sub.projectFiles.length > 0) {
-      const preferredNames = [
-        'main.py', 'app.py', 'analysis.py', 'eda.py', 'agent.py', 'index.py', 'solution.py',
-        'main.ipynb', 'analysis.ipynb', 'Main.java', 'main.sql', 'queries.sql', 'solution.sql', 'main.pls',
-      ];
-      const picked =
-        preferredNames
-          .map((n) => sub.projectFiles.find((f) => (f.filename || f.path || '').toLowerCase() === n.toLowerCase()))
-          .find(Boolean) ||
-        sub.projectFiles.find((f) => /\.(py|ipynb|java|sql|pls|plsql|js|xlsx|xlsm|xls|csv|pbix|pbit|dax|pq)$/i.test(f.filename || f.path || '')) ||
-        sub.projectFiles[0];
-      const entryFile = picked?.filename || picked?.path || 'main.py';
-
-      result = await executeMultiFileProject({
-        skillSlug: sub.task.skill.slug,
-        files: sub.projectFiles,
-        entryFile,
-        timeoutMs: isGenAiSkill ? 25000 : 12000,
-        pythonBin,
-      });
-    } else {
-      result = await executeCodeSnippet({
-        language: sub.task.skill.slug,
-        code: sub.submittedCode || '',
-        timeoutMs: isGenAiSkill ? 25000 : 10000,
-        pythonBin,
-      });
-    }
+    const result = await runRepoOrFilesForAdmin({
+      githubRepoUrl: sub.githubRepoUrl,
+      githubBranch: 'main',
+      projectFiles: sub.projectFiles,
+      submittedCode: sub.submittedCode,
+      skillSlug: sub.task.skill.slug,
+      timeoutMs: isGenAiSkill ? 25000 : 15000,
+      pythonBin,
+    });
 
     res.status(200).json({
       success: true,
-      stdout: result.stdout,
-      stderr: result.stderr,
-      executionTimeMs: result.executionTimeMs,
-      exitCode: result.exitCode,
+      stdout: result.stdout || '',
+      stderr: result.stderr || '',
+      executionTimeMs: result.executionTimeMs ?? 0,
+      exitCode: result.exitCode ?? 0,
+      detectedLanguage: result.detectedLanguage || sub.task.skill.name,
+      entryFile: result.entryFile,
+      filesCount: result.filesCount,
+      visualReport: result.visualReport || null,
     });
   } catch (error) {
     next(error);

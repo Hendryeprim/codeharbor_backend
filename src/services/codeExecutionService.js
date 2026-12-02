@@ -7,6 +7,7 @@ import { executePlsql } from './plsqlExecutionService.js';
 import {
   executeExcelOrCsv,
   executeJupyterNotebook,
+  executeDataAnalystPython,
   inspectPowerBiFile,
 } from './dataAnalystExecutionService.js';
 
@@ -836,6 +837,30 @@ export const executeMultiFileProject = async ({
         executionTimeMs: compileRes.executionTimeMs,
         exitCode: 0,
         detectedLanguage: isGenAi ? 'Python (Gen AI)' : 'Python',
+      };
+    }
+
+    const isDataAnalystProject =
+      normSkill.includes('data') ||
+      normSkill.includes('analyst') ||
+      /\b(matplotlib|seaborn|pyplot|plotly|model\.bim|pbip|pbix|openpyxl|pandas|report\.json)\b/i.test(entryContent) ||
+      files.some((f) => /\.(pbip|pbix|pbit|bim|tmdl|dax|xlsx|xlsm|xls|csv|ipynb)$/i.test(f.filename || f.path || ''));
+
+    if (detected === 'python' && isDataAnalystProject) {
+      const resolvedPy = pythonBin || (await getPythonCommand());
+      const daPyRes = await executeDataAnalystPython({
+        filePath: path.join(workDir, safeEntry),
+        content: entryContent,
+        filename: safeEntry,
+        cwd: workDir,
+        pythonBin: resolvedPy,
+        timeoutMs: Math.max(timeoutMs, 20000),
+      });
+      return {
+        success: daPyRes.exitCode === 0,
+        ...daPyRes,
+        detectedLanguage: daPyRes.visualReport?.kind === 'powerbi' ? 'Power BI (Python)' : 'Python (Data Analyst)',
+        stdout: daPyRes.stdout || (daPyRes.exitCode === 0 ? 'Program executed successfully with no output.' : ''),
       };
     }
 
