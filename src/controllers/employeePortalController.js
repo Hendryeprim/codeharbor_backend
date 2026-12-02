@@ -3,7 +3,7 @@ import { createAuditLog } from '../utils/auditLogger.js';
 import { analyzeProjectStructure, extractZipSafely } from '../services/isolatedExecutionService.js';
 import { generateManagedProjectPreview } from '../services/managedProjectPreviewService.js';
 import { runIsolatedProjectExecution } from '../services/isolatedExecutionWorker.js';
-import { autoAssignSkillProjectToEmployee, syncEmployeePrimarySkillTrack } from './skillTaskController.js';
+import { syncEmployeePrimarySkillTrack } from './skillTaskController.js';
 import path from 'path';
 import fs from 'fs';
 
@@ -57,36 +57,6 @@ export const getEmployeeDashboard = async (req, res, next) => {
       orderBy: { assignedAt: 'desc' },
     });
 
-    // Self-healing: if employee has no assigned projects yet but has a primarySkill, automatically assign skill project (except Gen AI)
-    const isGenAi = (profile.primarySkill || '').toLowerCase().includes('gen') || (profile.primarySkill || '').toLowerCase().includes('ai');
-    if (assignments.length === 0 && profile.primarySkill && !isGenAi) {
-      await autoAssignSkillProjectToEmployee(profile.id, profile.primarySkill).catch(() => {});
-      assignments = await prisma.projectAssignment.findMany({
-        where: { employeeProfileId: profile.id },
-        include: {
-          project: {
-            include: {
-              submissions: {
-                include: {
-                  versions: {
-                    orderBy: { versionNumber: 'desc' },
-                    take: 1,
-                    include: {
-                      feedbacks: {
-                        orderBy: { createdAt: 'desc' },
-                        take: 1,
-                      },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-        orderBy: { assignedAt: 'desc' },
-      });
-    }
-
     const now = new Date();
     const assignedCount = assignments.filter((a) => a.project.status === 'ASSIGNED').length;
     const inProgressCount = assignments.filter((a) => a.project.status === 'IN_PROGRESS').length;
@@ -105,9 +75,12 @@ export const getEmployeeDashboard = async (req, res, next) => {
       include: { project: { select: { title: true } } },
     });
 
-    // Recent notifications
+    // Recent Admin notifications only
     const notifications = await prisma.notification.findMany({
-      where: { userId: req.user.id },
+      where: {
+        userId: req.user.id,
+        type: { in: ['ADMIN_MESSAGE', 'ANNOUNCEMENT', 'TASK_ALERT'] },
+      },
       orderBy: { createdAt: 'desc' },
       take: 6,
     });
@@ -200,34 +173,6 @@ export const getMyProjects = async (req, res, next) => {
       },
       orderBy: { assignedAt: 'desc' },
     });
-
-    // Self-healing: if employee has no assigned projects yet but has a primarySkill, automatically assign skill project (except Gen AI)
-    const isGenAi = (profile.primarySkill || '').toLowerCase().includes('gen') || (profile.primarySkill || '').toLowerCase().includes('ai');
-    if (assignments.length === 0 && profile.primarySkill && !isGenAi) {
-      await autoAssignSkillProjectToEmployee(profile.id, profile.primarySkill).catch(() => {});
-      assignments = await prisma.projectAssignment.findMany({
-        where,
-        include: {
-          project: {
-            include: {
-              requirements: true,
-              submissions: {
-                include: {
-                  versions: {
-                    orderBy: { versionNumber: 'desc' },
-                    take: 1,
-                    include: {
-                      feedbacks: { orderBy: { createdAt: 'desc' }, take: 1 },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        },
-        orderBy: { assignedAt: 'desc' },
-      });
-    }
 
     const projects = assignments.map((a) => {
       const p = a.project;
@@ -793,14 +738,18 @@ export const getMySubmissions = async (req, res, next) => {
 // ==========================================
 export const getMyNotifications = async (req, res, next) => {
   try {
+    const adminNotifWhere = {
+      userId: req.user.id,
+      type: { in: ['ADMIN_MESSAGE', 'ANNOUNCEMENT', 'TASK_ALERT'] },
+    };
     const [notifications, unreadCount] = await Promise.all([
       prisma.notification.findMany({
-        where: { userId: req.user.id },
+        where: adminNotifWhere,
         orderBy: { createdAt: 'desc' },
         take: 60,
       }),
       prisma.notification.count({
-        where: { userId: req.user.id, isRead: false },
+        where: { ...adminNotifWhere, isRead: false },
       }),
     ]);
 
@@ -1034,10 +983,49 @@ export const deleteMyProject = async (req, res, next) => {
       console.warn('[DeleteProject] Cleanup warning:', cleanErr.message);
     }
 
-    // Delete project from database (cascades to assignments, requirements, submissions, versions, executions, tasks)
-    await prisma.project.delete({
-      where: { id: project.id },
+    const assigneeCount = await prisma.projectAssignment.count({
+      where: { projectId: project.id },
     });
+
+    if (project.createdById !== profile.userId && assigneeCount > 1) {
+      await prisma.projectAssignment.deleteMany({
+        where: { projectId: project.id, employeeProfileId: profile.id },
+      });
+    } else {
+      // Clean up child relations explicitly inside a transaction to avoid FK constraint errors
+      await prisma.$transaction(async (tx) => {
+        await tx.projectTask.deleteMany({ where: { projectId: project.id } });
+        await tx.projectRequirement.deleteMany({ where: { projectId: project.id } });
+        await tx.projectAssignment.deleteMany({ where: { projectId: project.id } });
+        const subs = await tx.projectSubmission.findMany({
+          where: { projectId: project.id },
+          select: { id: true },
+        });
+        const subIds = subs.map((s) => s.id);
+        if (subIds.length > 0) {
+          await tx.projectFeedback.deleteMany({ where: { submissionId: { in: subIds } } });
+          const vers = await tx.projectVersion.findMany({
+            where: { submissionId: { in: subIds } },
+            select: { id: true },
+          });
+          const verIds = vers.map((v) => v.id);
+          if (verIds.length > 0) {
+            const execs = await tx.projectExecution.findMany({
+              where: { versionId: { in: verIds } },
+              select: { id: true },
+            });
+            const execIds = execs.map((ex) => ex.id);
+            if (execIds.length > 0) {
+              await tx.projectTestResult.deleteMany({ where: { executionId: { in: execIds } } });
+              await tx.projectExecution.deleteMany({ where: { id: { in: execIds } } });
+            }
+            await tx.projectVersion.deleteMany({ where: { id: { in: verIds } } });
+          }
+          await tx.projectSubmission.deleteMany({ where: { id: { in: subIds } } });
+        }
+        await tx.project.delete({ where: { id: project.id } });
+      });
+    }
 
     await createAuditLog({
       userId: req.user.id,
