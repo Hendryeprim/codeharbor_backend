@@ -1684,6 +1684,139 @@ export const testAdminTaskProject = async (req, res, next) => {
 };
 
 /**
+ * Admin: Fetch repo files for Interactive Admin Workspace (supports taskId, submissionId, or raw githubRepoUrl)
+ */
+export const getAdminWorkspaceRepoFiles = async (req, res) => {
+  try {
+    let { githubRepoUrl, githubBranch = 'main', taskId, submissionId, initialCode } = req.body || {};
+    let skillSlug = req.body?.skillSlug || 'python';
+    let fallbackFiles = [];
+
+    if (submissionId) {
+      const sub = await prisma.skillTaskSubmission.findUnique({
+        where: { id: submissionId },
+        include: { task: { include: { skill: true } } },
+      });
+      if (sub) {
+        githubRepoUrl = githubRepoUrl || sub.githubRepoUrl || sub.task?.githubRepoUrl;
+        githubBranch = sub.task?.githubBranch || githubBranch;
+        skillSlug = sub.task?.skill?.slug || skillSlug;
+        if (Array.isArray(sub.projectFiles) && sub.projectFiles.length > 0) {
+          fallbackFiles = sub.projectFiles;
+        } else if (sub.submittedCode) {
+          fallbackFiles = [{ filename: 'solution.py', path: 'solution.py', content: sub.submittedCode }];
+        }
+      }
+    } else if (taskId && !String(taskId).startsWith('draft_')) {
+      const task = await prisma.skillTask.findUnique({
+        where: { id: taskId },
+        include: { skill: true },
+      });
+      if (task) {
+        githubRepoUrl = githubRepoUrl || task.githubRepoUrl;
+        githubBranch = task.githubBranch || githubBranch;
+        skillSlug = task.skill?.slug || skillSlug;
+        if (task.initialCode) {
+          fallbackFiles = [{ filename: 'main.py', path: 'main.py', content: task.initialCode }];
+        }
+      }
+    }
+
+    if (githubRepoUrl && githubRepoUrl.trim()) {
+      const repoData = await fetchGithubRepoFiles(githubRepoUrl.trim(), githubBranch || 'main');
+      return res.status(200).json({
+        success: true,
+        repo: { owner: repoData.owner, repo: repoData.repo, branch: repoData.branch },
+        files: repoData.files,
+        skillSlug,
+      });
+    }
+
+    if (fallbackFiles.length > 0) {
+      return res.status(200).json({ success: true, repo: null, files: fallbackFiles, skillSlug });
+    }
+
+    if (initialCode) {
+      return res.status(200).json({
+        success: true,
+        repo: null,
+        files: [{ filename: 'main.py', path: 'main.py', content: initialCode }],
+        skillSlug,
+      });
+    }
+
+    return res.status(200).json({ success: true, repo: null, files: [], skillSlug });
+  } catch (error) {
+    res.status(400).json({
+      success: false,
+      message: error.message || 'Failed to load repository files.',
+    });
+  }
+};
+
+/**
+ * Admin: Start full interactive terminal session (supports pip, venv, Live Streamlit, Data Analyst, SQL, stdin)
+ */
+export const startAdminWorkspaceTerminal = async (req, res, next) => {
+  try {
+    const { taskId: workspaceKey } = req.params;
+    const { code, projectFiles, entryFile, rawCommand, skillSlug = 'python' } = req.body || {};
+
+    let resolvedSkillSlug = skillSlug;
+    const rawKey = String(workspaceKey || '');
+    if (rawKey.startsWith('task_')) {
+      const realTaskId = rawKey.slice(5);
+      const t = await prisma.skillTask.findUnique({ where: { id: realTaskId }, include: { skill: true } });
+      if (t?.skill?.slug) resolvedSkillSlug = t.skill.slug;
+    } else if (rawKey.startsWith('sub_')) {
+      const realSubId = rawKey.slice(4);
+      const s = await prisma.skillTaskSubmission.findUnique({
+        where: { id: realSubId },
+        include: { task: { include: { skill: true } } },
+      });
+      if (s?.task?.skill?.slug) resolvedSkillSlug = s.task.skill.slug;
+    }
+
+    const session = await startInteractiveSession({
+      userId: req.user.id,
+      taskId: workspaceKey,
+      skillSlug: resolvedSkillSlug,
+      files: Array.isArray(projectFiles) ? projectFiles : [],
+      code: code || '',
+      entryFile: entryFile || 'main.py',
+      rawCommand: rawCommand || '',
+      requestHost: req.get('host') || '',
+    });
+
+    res.status(200).json({
+      success: true,
+      sessionId: session.sessionId,
+      detectedLanguage: session.detectedLanguage,
+      cwd: session.cwd,
+      venv: session.venv,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const downloadAdminWorkspaceZip = async (req, res, next) => {
+  try {
+    const filesToZip = Array.isArray(req.body?.files) ? req.body.files : [];
+    if (filesToZip.length === 0) {
+      return res.status(400).json({ success: false, message: 'No project files to download.' });
+    }
+    const zipBuffer = buildWorkspaceZipBuffer(filesToZip);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', 'attachment; filename="project-workspace.zip"');
+    res.setHeader('Content-Length', zipBuffer.length);
+    return res.send(zipBuffer);
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
  * Admin: Run submitted code or GitHub repository to verify output
  */
 export const runAdminSubmissionCode = async (req, res, next) => {

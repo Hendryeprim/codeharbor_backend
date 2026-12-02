@@ -69,6 +69,15 @@ import {
   assignEmployeeSkills,
   getAdminSubmissions,
   testAdminTaskProject,
+  getAdminWorkspaceRepoFiles,
+  startAdminWorkspaceTerminal,
+  downloadAdminWorkspaceZip,
+  streamTaskTerminal,
+  sendTaskTerminalInput,
+  stopTaskTerminal,
+  stopTaskPreview,
+  getTaskEnvironmentStatus,
+  createTaskVenv,
   runAdminSubmissionCode,
   reviewTaskSubmission,
   getAdminSkillProgressDashboard,
@@ -188,6 +197,17 @@ router.post('/curriculum/employees/:employeeProfileId/skills', assignEmployeeSki
 router.get('/curriculum/submissions', getAdminSubmissions);
 router.post('/curriculum/submissions/:submissionId/run', runAdminSubmissionCode);
 router.post('/curriculum/submissions/:submissionId/review', reviewTaskSubmission);
+
+// Admin Full Interactive Workspace & Terminal (Matches Employee Workspace Runner)
+router.post('/curriculum/workspace/repo-files', getAdminWorkspaceRepoFiles);
+router.post('/curriculum/workspace/download-zip', downloadAdminWorkspaceZip);
+router.post('/curriculum/workspace/:taskId/terminal/start', startAdminWorkspaceTerminal);
+router.get('/curriculum/workspace/:taskId/terminal/:sessionId/stream', streamTaskTerminal);
+router.post('/curriculum/workspace/:taskId/terminal/:sessionId/input', sendTaskTerminalInput);
+router.post('/curriculum/workspace/:taskId/terminal/:sessionId/stop', stopTaskTerminal);
+router.post('/curriculum/workspace/:taskId/preview/stop', stopTaskPreview);
+router.post('/curriculum/workspace/:taskId/env/status', getTaskEnvironmentStatus);
+router.post('/curriculum/workspace/:taskId/env/create-venv', createTaskVenv);
 
 router.get('/curriculum/progress-matrix', getAdminSkillProgressDashboard);
 router.get('/curriculum/stats', getAdminSkillStats);
