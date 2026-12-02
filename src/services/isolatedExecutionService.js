@@ -180,9 +180,10 @@ export const analyzeProjectStructure = (projectDir) => {
     }
   }
 
-  // Data Analyst checks (Excel, CSV, Jupyter, Power BI)
+  // Data Analyst checks (Excel, CSV, Jupyter, Power BI / PBIP / BIM)
   const dataExts = normalized.filter((f) =>
-    /\.(csv|xlsx|xlsm|xls|xlsb|ipynb|pbix|pbit|dax|pq)$/i.test(f)
+    /\.(csv|xlsx|xlsm|xls|xlsb|ipynb|pbix|pbit|pbip|bim|tmdl|pbir|dax|pq)$/i.test(f) ||
+    /(^|\/)(model\.bim|report\.json)$/i.test(f)
   );
   if (dataExts.length > 0) {
     analysis.hasDataFiles = true;

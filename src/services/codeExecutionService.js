@@ -428,13 +428,27 @@ const getPythonCommand = async () => {
 };
 
 export const detectLanguageFromFilename = (filename = '', fallback = 'python') => {
-  const lower = String(filename || '').toLowerCase().trim();
+  const lower = String(filename || '').replace(/\\/g, '/').toLowerCase().trim();
+  const base = path.posix.basename(lower);
   const fb = (fallback || 'python').toLowerCase().trim();
   if (lower.endsWith('.py')) return 'python';
   if (lower.endsWith('.ipynb')) return 'ipynb';
   if (lower.endsWith('.xlsx') || lower.endsWith('.xlsm') || lower.endsWith('.xls') || lower.endsWith('.xlsb')) return 'excel';
   if (lower.endsWith('.csv')) return 'csv';
-  if (lower.endsWith('.pbix') || lower.endsWith('.pbit')) return 'powerbi';
+  if (
+    lower.endsWith('.pbix') ||
+    lower.endsWith('.pbit') ||
+    lower.endsWith('.pbip') ||
+    lower.endsWith('.bim') ||
+    lower.endsWith('.tmdl') ||
+    lower.endsWith('.pbir') ||
+    base === 'model.bim' ||
+    base === 'definition.pbir' ||
+    ((base === 'report.json' || base === 'visual.json' || base === 'page.json') &&
+      (lower.includes('.report/') || lower.includes('/definition/') || base === 'report.json'))
+  ) {
+    return 'powerbi';
+  }
   if (lower.endsWith('.dax') || lower.endsWith('.pq')) return 'dax';
   if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) return 'javascript';
   if (lower.endsWith('.java')) return 'java';

@@ -795,7 +795,10 @@ export const generateManagedProjectPreview = async (options = {}) => {
       const hasPython = files.some((f) => f.endsWith('.py'));
       const hasJava = files.some((f) => f.endsWith('.java') || f.endsWith('pom.xml'));
       const hasSql = files.some((f) => /\.(sql|pls|plsql)$/i.test(f));
-      const dataAnalystFiles = files.filter((f) => /\.(xlsx|xlsm|xls|xlsb|csv|ipynb|pbix|pbit|dax|pq)$/i.test(f));
+      const dataAnalystFiles = files.filter((f) =>
+        /\.(xlsx|xlsm|xls|xlsb|csv|ipynb|pbix|pbit|pbip|bim|tmdl|pbir|dax|pq)$/i.test(f) ||
+        /(^|\/)(model\.bim|report\.json)$/i.test(f)
+      );
       const hasDataAnalyst = dataAnalystFiles.length > 0;
       const isGenAi = detectGenAiProject({ project, targetDir, files });
 

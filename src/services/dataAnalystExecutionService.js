@@ -5,7 +5,7 @@ import { spawn } from 'child_process';
 import { getSystemPythonCommand, buildSafeEnv } from './pythonEnvService.js';
 
 const EXCEL_EXTENSIONS = new Set(['.xlsx', '.xlsm', '.xls', '.xlsb', '.csv']);
-const POWERBI_EXTENSIONS = new Set(['.pbix', '.pbit', '.dax', '.pq']);
+const POWERBI_EXTENSIONS = new Set(['.pbix', '.pbit', '.dax', '.pq', '.pbip', '.bim', '.tmdl', '.pbir']);
 
 export const isExcelOrCsvFile = (filename = '') =>
   EXCEL_EXTENSIONS.has(path.extname(String(filename).toLowerCase()));
@@ -13,8 +13,17 @@ export const isExcelOrCsvFile = (filename = '') =>
 export const isNotebookFile = (filename = '') =>
   path.extname(String(filename).toLowerCase()) === '.ipynb';
 
-export const isPowerBiFile = (filename = '') =>
-  POWERBI_EXTENSIONS.has(path.extname(String(filename).toLowerCase()));
+export const isPowerBiFile = (filename = '') => {
+  const clean = String(filename || '').replace(/\\/g, '/').toLowerCase().trim();
+  const ext = path.extname(clean);
+  if (POWERBI_EXTENSIONS.has(ext)) return true;
+  const base = path.basename(clean);
+  if (base === 'model.bim' || base === 'definition.pbir') return true;
+  if (base === 'report.json' || base === 'visual.json' || base === 'page.json') {
+    return clean.includes('.report/') || clean.includes('/definition/') || base === 'report.json';
+  }
+  return false;
+};
 
 const runPythonInline = async ({ pythonBin, cwd, script, args = [], timeoutMs = 15000 }) => {
   const startTime = Date.now();
@@ -638,8 +647,190 @@ export const executeJupyterNotebook = async ({
   }
 };
 
+const POWERBI_PARSER_PY = `
+import json, os, re, zipfile
+
+def _pbi_decode_json_bytes(raw_bytes):
+    for enc in ('utf-8-sig', 'utf-16-le', 'utf-8', 'latin-1'):
+        try:
+            text = raw_bytes.decode(enc).lstrip('\\ufeff\\x00')
+            return json.loads(text)
+        except Exception:
+            continue
+    return None
+
+def _pbi_read_json_file(fpath):
+    try:
+        with open(fpath, 'rb') as f:
+            return _pbi_decode_json_bytes(f.read())
+    except Exception:
+        return None
+
+def _pbi_expr_to_str(expr):
+    if isinstance(expr, list):
+        return '\\n'.join(str(x) for x in expr).strip()
+    return str(expr or '').strip()
+
+def _pbi_parse_layout_dict(layout, visual_report):
+    if not isinstance(layout, dict):
+        return
+    sections = layout.get('sections', [])
+    for idx, sec in enumerate(sections, 1):
+        pname = sec.get('displayName') or sec.get('name') or f'Page {idx}'
+        vcs = sec.get('visualContainers', [])
+        visual_items = []
+        for v_idx, vc in enumerate(vcs, 1):
+            vtype = 'visual'
+            vtitle = f'Visual {v_idx}'
+            fields = []
+            try:
+                cfg_raw = vc.get('config', '{}')
+                cfg = json.loads(cfg_raw) if isinstance(cfg_raw, str) else (cfg_raw or {})
+                sv = cfg.get('singleVisual', {})
+                vtype = sv.get('visualType') or 'visual'
+                projs = sv.get('projections', {})
+                if isinstance(projs, dict):
+                    for role_items in projs.values():
+                        if isinstance(role_items, list):
+                            for item in role_items:
+                                qref = item.get('queryRef') if isinstance(item, dict) else None
+                                if qref:
+                                    fields.append(qref)
+                vc_objs = sv.get('vcObjects', {})
+                title_arr = vc_objs.get('title', []) if isinstance(vc_objs, dict) else []
+                if title_arr and isinstance(title_arr, list):
+                    tprop = title_arr[0].get('properties', {}).get('text', {}).get('expr', {}).get('Literal', {}).get('Value')
+                    if tprop:
+                        vtitle = str(tprop).strip("'")
+            except Exception:
+                pass
+            visual_items.append({"title": vtitle, "visualType": vtype, "fields": fields[:6]})
+        if not any(p.get('name') == pname for p in visual_report["pages"]):
+            visual_report["pages"].append({"name": pname, "visuals": visual_items})
+
+def _pbi_parse_model_dict(parsed, visual_report):
+    if not isinstance(parsed, dict):
+        return
+    model_schema = parsed.get('model') if isinstance(parsed.get('model'), dict) else (parsed if 'tables' in parsed else None)
+    if not model_schema:
+        return
+    tables = model_schema.get('tables', [])
+    existing_tables = {t.get('name') for t in visual_report["tables"]}
+    for t in tables:
+        tname = t.get('name', 'Table')
+        if str(tname).startswith('LocalDateTable_') or tname in existing_tables:
+            continue
+        existing_tables.add(tname)
+        cols = [c.get('name') for c in t.get('columns', []) if isinstance(c, dict) and c.get('name')]
+        measures = [
+            {"name": m.get('name'), "expression": _pbi_expr_to_str(m.get('expression', ''))}
+            for m in t.get('measures', []) if isinstance(m, dict) and m.get('name')
+        ]
+        visual_report["tables"].append({
+            "name": tname,
+            "columns": cols,
+            "measures": measures,
+        })
+    for r in model_schema.get('relationships', []):
+        if isinstance(r, dict) and r.get('fromTable') and r.get('toTable'):
+            rel_obj = {
+                "from": f'{r.get("fromTable")}.{r.get("fromColumn", "")}',
+                "to": f'{r.get("toTable")}.{r.get("toColumn", "")}',
+            }
+            if rel_obj not in visual_report["relationships"]:
+                visual_report["relationships"].append(rel_obj)
+
+def _pbi_parse_tmdl_text(txt, visual_report):
+    table_m = re.search(r'^\\s*table\\s+\\x27?([^\\r\\n\\x27]+)\\x27?', txt, flags=re.MULTILINE)
+    if not table_m:
+        return
+    tname = table_m.group(1).strip()
+    if tname.startswith('LocalDateTable_'):
+        return
+    cols = [m.strip().strip("'") for m in re.findall(r'^\\s+column\\s+([^\\r\\n:=]+)', txt, flags=re.MULTILINE)]
+    measures = []
+    for m in re.finditer(r'^\\s+measure\\s+\\x27?([^\\x27=\\r\\n]+?)\\x27?\\s*=\\s*(.+)$', txt, flags=re.MULTILINE):
+        measures.append({"name": m.group(1).strip(), "expression": m.group(2).strip()})
+    if not any(t.get('name') == tname for t in visual_report["tables"]):
+        visual_report["tables"].append({"name": tname, "columns": cols, "measures": measures})
+
+def _pbi_parse_pbix_archive(zf_path, visual_report):
+    with zipfile.ZipFile(zf_path, 'r') as zf:
+        entries = zf.namelist()
+        visual_report["entriesCount"] = len(entries)
+        if 'Report/Layout' in entries:
+            _pbi_parse_layout_dict(_pbi_decode_json_bytes(zf.read('Report/Layout')), visual_report)
+        for cand in ('DataModelSchema', 'DiagramLayout', 'Metadata'):
+            if cand in entries:
+                parsed = _pbi_decode_json_bytes(zf.read(cand))
+                if isinstance(parsed, dict) and parsed.get('model'):
+                    _pbi_parse_model_dict(parsed, visual_report)
+                    break
+
+def scan_powerbi_workspace(root_dir, visual_report):
+    if not root_dir or not os.path.isdir(root_dir):
+        return False
+    found_any = False
+    pbir_pages = {}
+    for cur, dirs, files in os.walk(root_dir):
+        dirs[:] = [d for d in dirs if d not in ('node_modules', '.git', '__pycache__', 'venv', '.venv')]
+        for fn in sorted(files):
+            full = os.path.join(cur, fn)
+            low = fn.lower()
+            if low == 'model.bim' or low.endswith('.bim'):
+                parsed = _pbi_read_json_file(full)
+                if parsed:
+                    _pbi_parse_model_dict(parsed, visual_report)
+                    found_any = True
+            elif low == 'report.json':
+                parsed = _pbi_read_json_file(full)
+                if isinstance(parsed, dict) and 'sections' in parsed:
+                    _pbi_parse_layout_dict(parsed, visual_report)
+                    found_any = True
+            elif low == 'page.json':
+                parsed = _pbi_read_json_file(full)
+                if isinstance(parsed, dict):
+                    pdir = os.path.basename(cur)
+                    pname = parsed.get('displayName') or parsed.get('name') or pdir
+                    pbir_pages.setdefault(pdir, {"name": pname, "visuals": []})
+                    pbir_pages[pdir]["name"] = pname
+                    found_any = True
+            elif low == 'visual.json':
+                parsed = _pbi_read_json_file(full)
+                if isinstance(parsed, dict):
+                    vis = parsed.get('visual', {})
+                    vtype = vis.get('visualType') or parsed.get('visualType') or 'visual'
+                    # extract page folder name (.../pages/<pageId>/visuals/<visId>/visual.json)
+                    parts = cur.replace('\\\\', '/').split('/')
+                    p_key = parts[-3] if len(parts) >= 3 and parts[-2].lower() == 'visuals' else 'Page 1'
+                    pbir_pages.setdefault(p_key, {"name": p_key, "visuals": []})
+                    vtitle = parsed.get('name') or vtype
+                    pbir_pages[p_key]["visuals"].append({"title": vtitle, "visualType": vtype, "fields": []})
+                    found_any = True
+            elif low.endswith('.tmdl'):
+                try:
+                    with open(full, 'r', encoding='utf-8', errors='replace') as tf:
+                        _pbi_parse_tmdl_text(tf.read(), visual_report)
+                    found_any = True
+                except Exception:
+                    pass
+            elif low.endswith('.pbix') or low.endswith('.pbit'):
+                try:
+                    _pbi_parse_pbix_archive(full, visual_report)
+                    found_any = True
+                except Exception:
+                    pass
+            elif low.endswith('.pbip'):
+                found_any = True
+    for pg in pbir_pages.values():
+        if not any(p.get('name') == pg['name'] for p in visual_report["pages"]):
+            visual_report["pages"].append(pg)
+    return bool(found_any and (visual_report["pages"] or visual_report["tables"] or visual_report["daxDefinitions"] or visual_report["relationships"]))
+`;
+
 const DATA_PYTHON_RUNNER_SCRIPT = `
-import base64, glob, io, json, os, runpy, sys, time, traceback
+import base64, glob, io, json, os, re, runpy, sys, time, traceback, zipfile
+` + POWERBI_PARSER_PY + `
 
 target = sys.argv[1]
 report_path = sys.argv[2]
@@ -711,7 +902,6 @@ try:
 except Exception:
     pass
 
-# Also include newly written PNG charts saved directly by plt.savefig(...)
 for p in sorted(glob.glob(os.path.join(cwd, '*.png'))):
     if len(charts) >= 8:
         break
@@ -726,14 +916,30 @@ for p in sorted(glob.glob(os.path.join(cwd, '*.png'))):
         except Exception:
             pass
 
+pbi_report = {
+    "kind": "powerbi",
+    "filename": os.path.basename(target),
+    "pages": [],
+    "tables": [],
+    "relationships": [],
+    "daxDefinitions": [],
+    "entriesCount": 0,
+    "charts": charts,
+    "stdout": cap_out.getvalue(),
+}
+has_pbi = scan_powerbi_workspace(cwd, pbi_report)
+
 try:
     with open(report_path, 'w', encoding='utf-8') as rf:
-        json.dump({
-            "kind": "python",
-            "filename": os.path.basename(target),
-            "stdout": cap_out.getvalue(),
-            "charts": charts,
-        }, rf)
+        if has_pbi:
+            json.dump(pbi_report, rf)
+        else:
+            json.dump({
+                "kind": "python",
+                "filename": os.path.basename(target),
+                "stdout": cap_out.getvalue(),
+                "charts": charts,
+            }, rf)
 except Exception:
     pass
 
@@ -770,6 +976,7 @@ export const executeDataAnalystPython = async ({
 
 const POWERBI_INSPECT_SCRIPT = `
 import json, os, re, sys, zipfile
+` + POWERBI_PARSER_PY + `
 
 target = sys.argv[1]
 report_path = sys.argv[2]
@@ -812,103 +1019,47 @@ if ext in ('.dax', '.pq'):
     save_report()
     sys.exit(0)
 
-def decode_json_entry(raw_bytes):
-    for enc in ('utf-16-le', 'utf-8-sig', 'utf-8', 'latin-1'):
-        try:
-            text = raw_bytes.decode(enc).lstrip('\\ufeff\\x00')
-            return json.loads(text)
-        except Exception:
-            continue
-    return None
+if ext in ('.pbip', '.bim', '.json', '.tmdl', '.pbir'):
+    # Power BI Project (.pbip / model.bim / report.json / .tmdl)
+    print(f'=== Power BI Project Report: {name} ===')
+    target_dir = os.path.dirname(os.path.abspath(target))
+    parent_dir = os.path.dirname(target_dir)
+    scan_dir = parent_dir if os.path.basename(target_dir).lower().endswith(('.report', '.semanticmodel')) else target_dir
+    if ext == '.bim' or name.lower() == 'model.bim':
+        parsed = _pbi_read_json_file(target)
+        _pbi_parse_model_dict(parsed, visual_report)
+    elif name.lower() == 'report.json':
+        parsed = _pbi_read_json_file(target)
+        _pbi_parse_layout_dict(parsed, visual_report)
+    elif ext == '.tmdl':
+        with open(target, 'r', encoding='utf-8', errors='replace') as tf:
+            _pbi_parse_tmdl_text(tf.read(), visual_report)
+    scan_powerbi_workspace(scan_dir, visual_report)
+else:
+    print(f'=== Power BI Report Package: {name} ===')
+    print(f'File size: {os.path.getsize(target)} bytes')
+    try:
+        _pbi_parse_pbix_archive(target, visual_report)
+    except zipfile.BadZipFile:
+        print('Note: Could not open archive as standard PBIX/PBIT ZIP package.')
 
-print(f'=== Power BI Report Package: {name} ===')
-print(f'File size: {os.path.getsize(target)} bytes')
+if visual_report["pages"]:
+    print(f'\\nReport Pages ({len(visual_report["pages"])}):')
+    for idx, pg in enumerate(visual_report["pages"], 1):
+        vtypes = sorted(set(v.get("visualType", "visual") for v in pg.get("visuals", [])))
+        print(f'  {idx}. {pg["name"]} — {len(pg.get("visuals", []))} visuals [{", ".join(vtypes) or "none"}]')
 
-try:
-    with zipfile.ZipFile(target, 'r') as zf:
-        entries = zf.namelist()
-        visual_report["entriesCount"] = len(entries)
-        print(f'Package entries ({len(entries)}): ' + ', '.join(entries[:12]) + (' ...' if len(entries) > 12 else ''))
+if visual_report["tables"]:
+    print(f'\\nSemantic Model Tables ({len(visual_report["tables"])}):')
+    for t in visual_report["tables"][:20]:
+        print(f'  - {t["name"]}: {len(t.get("columns", []))} columns, {len(t.get("measures", []))} measures')
+        if t.get("measures"):
+            print(f'      DAX Measures: {", ".join(m["name"] for m in t["measures"][:10])}')
 
-        if 'Report/Layout' in entries:
-            layout = decode_json_entry(zf.read('Report/Layout'))
-            if isinstance(layout, dict):
-                sections = layout.get('sections', [])
-                print(f'\\nReport Pages ({len(sections)}):')
-                for idx, sec in enumerate(sections, 1):
-                    pname = sec.get('displayName') or sec.get('name') or f'Page {idx}'
-                    vcs = sec.get('visualContainers', [])
-                    vtypes = []
-                    visual_items = []
-                    for v_idx, vc in enumerate(vcs, 1):
-                        vtype = 'visual'
-                        vtitle = f'Visual {v_idx}'
-                        fields = []
-                        try:
-                            cfg = json.loads(vc.get('config', '{}'))
-                            sv = cfg.get('singleVisual', {})
-                            vtype = sv.get('visualType') or 'visual'
-                            vtypes.append(vtype)
-                            projs = sv.get('projections', {})
-                            if isinstance(projs, dict):
-                                for role_items in projs.values():
-                                    for item in role_items:
-                                        qref = item.get('queryRef')
-                                        if qref:
-                                            fields.append(qref)
-                            vc_objs = sv.get('vcObjects', {})
-                            title_arr = vc_objs.get('title', []) if isinstance(vc_objs, dict) else []
-                            if title_arr:
-                                tprop = title_arr[0].get('properties', {}).get('text', {}).get('expr', {}).get('Literal', {}).get('Value')
-                                if tprop:
-                                    vtitle = str(tprop).strip("'")
-                        except Exception:
-                            pass
-                        visual_items.append({"title": vtitle, "visualType": vtype, "fields": fields[:6]})
-                    visual_report["pages"].append({"name": pname, "visuals": visual_items})
-                    summary = ', '.join(sorted(set(vtypes))) if vtypes else 'none'
-                    print(f'  {idx}. {pname} — {len(vcs)} visuals [{summary}]')
-
-        model_schema = None
-        for cand in ('DataModelSchema', 'DiagramLayout', 'Metadata'):
-            if cand in entries:
-                parsed = decode_json_entry(zf.read(cand))
-                if isinstance(parsed, dict) and parsed.get('model'):
-                    model_schema = parsed['model']
-                    break
-        if model_schema:
-            tables = model_schema.get('tables', [])
-            visible_tables = [t for t in tables if not str(t.get('name', '')).startswith('LocalDateTable_')]
-            print(f'\\nSemantic Model Tables ({len(visible_tables)}):')
-            for t in visible_tables[:20]:
-                tname = t.get('name', 'Table')
-                cols = [c.get('name') for c in t.get('columns', []) if c.get('name')]
-                measures = [
-                    {"name": m.get('name'), "expression": m.get('expression', '')}
-                    for m in t.get('measures', []) if m.get('name')
-                ]
-                visual_report["tables"].append({
-                    "name": tname,
-                    "columns": cols,
-                    "measures": measures,
-                })
-                print(f'  - {tname}: {len(cols)} columns, {len(measures)} measures')
-                if measures:
-                    print(f'      DAX Measures: {", ".join(m["name"] for m in measures[:10])}')
-            rels = model_schema.get('relationships', [])
-            if rels:
-                print(f'\\nRelationships ({len(rels)}):')
-                for r in rels[:15]:
-                    rel_obj = {
-                        "from": f'{r.get("fromTable")}.{r.get("fromColumn")}',
-                        "to": f'{r.get("toTable")}.{r.get("toColumn")}',
-                    }
-                    visual_report["relationships"].append(rel_obj)
-                    print(f'  - {rel_obj["from"]} -> {rel_obj["to"]}')
-        elif 'DataModel' in entries:
-            print('\\nDataModel: Compressed XVelocity binary model present (schema metadata embedded).')
-except zipfile.BadZipFile:
-    print('Note: Could not open archive as standard PBIX/PBIT ZIP package.')
+if visual_report["relationships"]:
+    print(f'\\nRelationships ({len(visual_report["relationships"])}):')
+    for r in visual_report["relationships"][:15]:
+        print(f'  - {r["from"]} -> {r["to"]}')
 
 save_report()
 `;

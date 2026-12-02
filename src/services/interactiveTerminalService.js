@@ -110,6 +110,22 @@ const emitEvent = (session, eventName, payload) => {
   }
 };
 
+const isDataAnalystPythonContext = (skillSlug = '', files = [], pySource = '') => {
+  if (/\binput\s*\(/.test(pySource)) return false;
+  const s = String(skillSlug || '').toLowerCase();
+  if (s.includes('data') || s.includes('analyst') || s.includes('powerbi') || s.includes('bi')) return true;
+  if (/\b(matplotlib|seaborn|pyplot|plotly|model\.bim|pbip|pbix|openpyxl|pandas|report\.json)\b/i.test(pySource)) {
+    return true;
+  }
+  if (
+    Array.isArray(files) &&
+    files.some((f) => /\.(pbip|pbix|pbit|bim|tmdl|dax|xlsx|xlsm|xls|csv|ipynb)$/i.test(f.filename || f.path || ''))
+  ) {
+    return true;
+  }
+  return false;
+};
+
 const isDangerousCommand = (cmd) => {
   const lower = cmd.toLowerCase();
   const blockedPatterns = [
@@ -342,6 +358,35 @@ export const startInteractiveSession = async ({
       if (firstArg.endsWith('.py') && isStreamlitFileContent(candidateAbs, code)) {
         detectedLanguage = 'Python (Gen AI)';
         streamlitTarget = firstArg;
+      } else if (
+        firstArg.endsWith('.py') &&
+        !rest.includes(' -') &&
+        fs.existsSync(candidateAbs) &&
+        isDataAnalystPythonContext(
+          skillSlug,
+          files,
+          (() => { try { return fs.readFileSync(candidateAbs, 'utf8'); } catch { return code; } })()
+        )
+      ) {
+        const pyBin = venv.exists && venv.pythonPath ? venv.pythonPath : await getSystemPythonCommand();
+        const pyRes = await executeDataAnalystPython({
+          filePath: candidateAbs,
+          filename: firstArg,
+          cwd: absCwd,
+          pythonBin: pyBin,
+        });
+        return createImmediateSession({
+          userId,
+          workspaceDir,
+          relCwd,
+          venv,
+          detectedLanguage: pyRes.visualReport?.kind === 'powerbi' ? 'Power BI (Python)' : 'Python (Data Analyst)',
+          stdout: pyRes.stdout,
+          stderr: pyRes.stderr,
+          exitCode: pyRes.exitCode ?? 0,
+          executionTimeMs: pyRes.executionTimeMs ?? 0,
+          visualReport: pyRes.visualReport || null,
+        });
       } else {
         const pyBin = venv.exists && venv.pythonPath ? `"${venv.pythonPath}"` : (await getSystemPythonCommand()) || 'python3';
         command = `${pyBin} -u ${rest}`;
@@ -559,12 +604,7 @@ export const startInteractiveSession = async ({
       if (isStreamlitFileContent(entryAbs, pySource)) {
         detectedLanguage = 'Python (Gen AI)';
         streamlitTarget = safeEntry;
-      } else if (
-        safeEntry.toLowerCase().endsWith('.py') &&
-        !/\binput\s*\(/.test(pySource) &&
-        (String(skillSlug || '').toLowerCase().includes('data') ||
-          /\b(matplotlib|seaborn|pyplot|plotly)\b/i.test(pySource))
-      ) {
+      } else if (safeEntry.toLowerCase().endsWith('.py') && isDataAnalystPythonContext(skillSlug, files, pySource)) {
         const pyBin = venv.exists && venv.pythonPath ? venv.pythonPath : await getSystemPythonCommand();
         const pyRes = await executeDataAnalystPython({
           filePath: fs.existsSync(entryAbs) ? entryAbs : null,
@@ -578,7 +618,7 @@ export const startInteractiveSession = async ({
           workspaceDir,
           relCwd,
           venv,
-          detectedLanguage: 'Python (Data Analyst)',
+          detectedLanguage: pyRes.visualReport?.kind === 'powerbi' ? 'Power BI (Python)' : 'Python (Data Analyst)',
           stdout: pyRes.stdout,
           stderr: pyRes.stderr,
           exitCode: pyRes.exitCode ?? 0,
