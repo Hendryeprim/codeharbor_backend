@@ -12,6 +12,8 @@ import {
   getMyNotifications,
   markMyNotificationRead,
   markAllMyNotificationsRead,
+  sendAdminMessage,
+  getMySentMessages,
   getMyProfile,
   updateMyProfile,
   getSubmissionExecution,
@@ -65,8 +67,10 @@ router.delete('/submissions/:submissionId', deleteMySubmission);
 router.get('/submissions/:versionId/execution', getSubmissionExecution);
 router.post('/submissions/:versionId/run', rerunSubmissionExecution);
 
-// Notifications
+// Notifications & Messaging with Admin
 router.get('/notifications', getMyNotifications);
+router.get('/notifications/sent', getMySentMessages);
+router.post('/notifications/send', sendAdminMessage);
 router.patch('/notifications/read-all', markAllMyNotificationsRead);
 router.patch('/notifications/:id/read', markMyNotificationRead);
 

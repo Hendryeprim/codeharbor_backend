@@ -788,6 +788,82 @@ export const markAllMyNotificationsRead = async (req, res, next) => {
   }
 };
 
+export const sendAdminMessage = async (req, res, next) => {
+  try {
+    const profile = await getAuthenticatedProfile(req.user.id);
+    if (!profile) {
+      return res.status(404).json({ success: false, message: 'Employee profile not found.' });
+    }
+
+    const cleanTitle = String(req.body?.title || '').trim();
+    const cleanMessage = String(req.body?.message || '').trim();
+    if (!cleanTitle || !cleanMessage) {
+      return res.status(400).json({
+        success: false,
+        message: 'Message title and message content are required.',
+      });
+    }
+
+    const admins = await prisma.user.findMany({
+      where: { role: 'ADMIN', isActive: true },
+      select: { id: true, name: true },
+    });
+    if (admins.length === 0) {
+      return res.status(404).json({ success: false, message: 'No active Admin accounts found.' });
+    }
+
+    const senderTag = `${profile.user.name} (${profile.employeeId})`;
+    await prisma.notification.createMany({
+      data: admins.map((adm) => ({
+        userId: adm.id,
+        title: `[From ${senderTag}] ${cleanTitle}`,
+        message: cleanMessage,
+        type: 'EMPLOYEE_MESSAGE',
+        link: `/admin/notifications?replyTo=${profile.id}`,
+      })),
+    });
+
+    await createAuditLog({
+      userId: req.user.id,
+      action: 'EMPLOYEE_MESSAGE_SENT',
+      entity: 'Notification',
+      entityId: profile.id,
+      details: {
+        fromProfileId: profile.id,
+        fromName: profile.user.name,
+        employeeId: profile.employeeId,
+        primarySkill: profile.primarySkill,
+        title: cleanTitle,
+        message: cleanMessage,
+      },
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json({
+      success: true,
+      message: 'Message sent to Admin successfully!',
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getMySentMessages = async (req, res, next) => {
+  try {
+    const messages = await prisma.auditLog.findMany({
+      where: {
+        userId: req.user.id,
+        action: 'EMPLOYEE_MESSAGE_SENT',
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 40,
+    });
+    res.status(200).json({ success: true, messages });
+  } catch (error) {
+    next(error);
+  }
+};
+
 // ==========================================
 // 7. EMPLOYEE PROFILE (READ ONLY PRIMARY SKILL!)
 // ==========================================
