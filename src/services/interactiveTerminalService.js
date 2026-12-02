@@ -6,6 +6,7 @@ import { detectLanguageFromFilename, executeCodeSnippet } from './codeExecutionS
 import {
   executeExcelOrCsv,
   executeJupyterNotebook,
+  executeDataAnalystPython,
   inspectPowerBiFile,
 } from './dataAnalystExecutionService.js';
 import { activeExecutionsMap, getAvailablePort, waitForPort } from './isolatedExecutionWorker.js';
@@ -120,7 +121,7 @@ const isDangerousCommand = (cmd) => {
   return blockedPatterns.some((re) => re.test(lower));
 };
 
-const createImmediateSession = ({ userId, workspaceDir, relCwd, venv, detectedLanguage, stdout = '', stderr = '', exitCode = 0, executionTimeMs = 0, refreshDeps = false }) => {
+const createImmediateSession = ({ userId, workspaceDir, relCwd, venv, detectedLanguage, stdout = '', stderr = '', exitCode = 0, executionTimeMs = 0, refreshDeps = false, visualReport = null }) => {
   const sessionId = `term_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
   const reqPath = path.join(workspaceDir, 'requirements.txt');
   const requirementsContent = refreshDeps && fs.existsSync(reqPath) ? fs.readFileSync(reqPath, 'utf8') : undefined;
@@ -139,6 +140,7 @@ const createImmediateSession = ({ userId, workspaceDir, relCwd, venv, detectedLa
 
   if (stdout) emitEvent(session, 'stdout', { text: stdout });
   if (stderr) emitEvent(session, 'stderr', { text: stderr });
+  if (visualReport) emitEvent(session, 'report', { report: visualReport });
   emitEvent(session, 'exit', {
     exitCode,
     executionTimeMs,
@@ -404,6 +406,7 @@ export const startInteractiveSession = async ({
         stderr: runnerRes.stderr,
         exitCode: runnerRes.exitCode ?? 0,
         executionTimeMs: runnerRes.executionTimeMs ?? 0,
+        visualReport: runnerRes.visualReport || null,
       });
     } else if (os.platform() === 'win32' && /^ls(\s+.*)?$/i.test(trimmedCmd)) {
       detectedLanguage = 'Shell';
@@ -495,6 +498,7 @@ export const startInteractiveSession = async ({
         stderr: runnerRes.stderr,
         exitCode: runnerRes.exitCode ?? 0,
         executionTimeMs: runnerRes.executionTimeMs ?? 0,
+        visualReport: runnerRes.visualReport || null,
       });
     }
 
@@ -551,9 +555,36 @@ export const startInteractiveSession = async ({
       const targetFile = Array.isArray(files)
         ? files.find((f) => (f.filename || f.path || '').replace(/\\/g, '/') === safeEntry)
         : null;
-      if (isStreamlitFileContent(entryAbs, targetFile?.content ?? code)) {
+      const pySource = targetFile?.content ?? code ?? '';
+      if (isStreamlitFileContent(entryAbs, pySource)) {
         detectedLanguage = 'Python (Gen AI)';
         streamlitTarget = safeEntry;
+      } else if (
+        safeEntry.toLowerCase().endsWith('.py') &&
+        !/\binput\s*\(/.test(pySource) &&
+        (String(skillSlug || '').toLowerCase().includes('data') ||
+          /\b(matplotlib|seaborn|pyplot|plotly)\b/i.test(pySource))
+      ) {
+        const pyBin = venv.exists && venv.pythonPath ? venv.pythonPath : await getSystemPythonCommand();
+        const pyRes = await executeDataAnalystPython({
+          filePath: fs.existsSync(entryAbs) ? entryAbs : null,
+          content: pySource,
+          filename: safeEntry,
+          cwd: workspaceDir,
+          pythonBin: pyBin,
+        });
+        return createImmediateSession({
+          userId,
+          workspaceDir,
+          relCwd,
+          venv,
+          detectedLanguage: 'Python (Data Analyst)',
+          stdout: pyRes.stdout,
+          stderr: pyRes.stderr,
+          exitCode: pyRes.exitCode ?? 0,
+          executionTimeMs: pyRes.executionTimeMs ?? 0,
+          visualReport: pyRes.visualReport || null,
+        });
       } else {
         const pyBin = venv.exists && venv.pythonPath ? `"${venv.pythonPath}"` : (await getSystemPythonCommand()) || 'python3';
         command = `${pyBin} -u "${safeEntry}"`;

@@ -55,6 +55,8 @@ import {
   getExecutionById,
   getAdminNotifications,
   markNotificationRead,
+  sendEmployeeMessage,
+  getSentEmployeeMessages,
   getAuditLogs,
 } from '../controllers/adminPortalController.js';
 import {
@@ -123,6 +125,8 @@ router.get('/executions/:id', getExecutionById);
 
 // Notifications & Audit Logs
 router.get('/notifications', getAdminNotifications);
+router.get('/notifications/sent', getSentEmployeeMessages);
+router.post('/notifications/send', sendEmployeeMessage);
 router.patch('/notifications/:id/read', markNotificationRead);
 router.get('/audit-logs', getAuditLogs);
 

@@ -1783,6 +1783,157 @@ export const markNotificationRead = async (req, res, next) => {
   }
 };
 
+export const sendEmployeeMessage = async (req, res, next) => {
+  try {
+    const {
+      recipientMode = 'SELECTED',
+      employeeProfileIds = [],
+      skillFilter = '',
+      title,
+      message,
+      link = '',
+      priorityType = 'ADMIN_MESSAGE',
+    } = req.body;
+
+    const cleanTitle = String(title || '').trim();
+    const cleanMessage = String(message || '').trim();
+    if (!cleanTitle || !cleanMessage) {
+      return res.status(400).json({
+        success: false,
+        message: 'Message title and message body are required.',
+      });
+    }
+
+    const mode = String(recipientMode || 'SELECTED').toUpperCase();
+    let profiles = [];
+
+    if (mode === 'ALL') {
+      profiles = await prisma.employeeProfile.findMany({
+        where: { status: 'ACTIVE' },
+        include: { user: { select: { id: true, name: true, email: true } } },
+      });
+    } else if (mode === 'SKILL' && skillFilter) {
+      const cleanSkill = String(skillFilter).trim();
+      profiles = await prisma.employeeProfile.findMany({
+        where: {
+          status: 'ACTIVE',
+          OR: [
+            { primarySkill: { equals: cleanSkill, mode: 'insensitive' } },
+            {
+              skillTracks: {
+                some: {
+                  skill: {
+                    name: { equals: cleanSkill, mode: 'insensitive' },
+                  },
+                },
+              },
+            },
+          ],
+        },
+        include: { user: { select: { id: true, name: true, email: true } } },
+      });
+    } else {
+      const ids = Array.isArray(employeeProfileIds) ? employeeProfileIds.filter(Boolean) : [];
+      if (ids.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Please select at least one employee to message.',
+        });
+      }
+      profiles = await prisma.employeeProfile.findMany({
+        where: {
+          OR: [{ id: { in: ids } }, { userId: { in: ids } }],
+        },
+        include: { user: { select: { id: true, name: true, email: true } } },
+      });
+    }
+
+    const uniqueByUser = new Map();
+    for (const p of profiles) {
+      if (p.user?.id && !uniqueByUser.has(p.user.id)) {
+        uniqueByUser.set(p.user.id, p);
+      }
+    }
+    const targetProfiles = Array.from(uniqueByUser.values());
+
+    if (targetProfiles.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'No matching active employees found for this message.',
+      });
+    }
+
+    const notifType = ['ADMIN_MESSAGE', 'ANNOUNCEMENT', 'TASK_ALERT'].includes(priorityType)
+      ? priorityType
+      : 'ADMIN_MESSAGE';
+    const cleanLink = String(link || '').trim() || '/employee/notifications';
+
+    await prisma.notification.createMany({
+      data: targetProfiles.map((p) => ({
+        userId: p.user.id,
+        title: cleanTitle,
+        message: cleanMessage,
+        type: notifType,
+        link: cleanLink,
+      })),
+    });
+
+    const recipientSummary = targetProfiles.map((p) => ({
+      profileId: p.id,
+      userId: p.user.id,
+      employeeId: p.employeeId,
+      name: p.user.name,
+      primarySkill: p.primarySkill,
+    }));
+
+    await createAuditLog({
+      userId: req.user.id,
+      action: 'ADMIN_MESSAGE_SENT',
+      entity: 'Notification',
+      entityId: targetProfiles[0].id,
+      details: {
+        recipientMode: mode,
+        skillFilter: skillFilter || null,
+        title: cleanTitle,
+        message: cleanMessage,
+        type: notifType,
+        link: cleanLink,
+        sentCount: targetProfiles.length,
+        recipients: recipientSummary,
+      },
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json({
+      success: true,
+      message: `Notification sent to ${targetProfiles.length} employee(s).`,
+      sentCount: targetProfiles.length,
+      recipients: recipientSummary,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getSentEmployeeMessages = async (req, res, next) => {
+  try {
+    const logs = await prisma.auditLog.findMany({
+      where: { action: 'ADMIN_MESSAGE_SENT' },
+      orderBy: { createdAt: 'desc' },
+      take: 40,
+      include: {
+        user: { select: { name: true, email: true } },
+      },
+    });
+    res.status(200).json({
+      success: true,
+      messages: logs,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const getAuditLogs = async (req, res, next) => {
   try {
     const logs = await prisma.auditLog.findMany({

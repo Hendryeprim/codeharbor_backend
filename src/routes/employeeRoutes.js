@@ -11,6 +11,7 @@ import {
   getMySubmissions,
   getMyNotifications,
   markMyNotificationRead,
+  markAllMyNotificationsRead,
   getMyProfile,
   updateMyProfile,
   getSubmissionExecution,
@@ -66,6 +67,7 @@ router.post('/submissions/:versionId/run', rerunSubmissionExecution);
 
 // Notifications
 router.get('/notifications', getMyNotifications);
+router.patch('/notifications/read-all', markAllMyNotificationsRead);
 router.patch('/notifications/:id/read', markMyNotificationRead);
 
 // Profile (Primary skill is read-only)
