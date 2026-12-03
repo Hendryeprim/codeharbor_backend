@@ -825,6 +825,8 @@ export const runTaskCode = async (req, res, next) => {
   }
 };
 
+const TASK_SKILL_SLUG_CACHE = new Map(); // taskId -> { slug, expiresAt }
+
 /**
  * Interactive terminal session endpoints (supports live stdin prompts like Python input())
  */
@@ -833,18 +835,26 @@ export const startTaskTerminal = async (req, res, next) => {
     const { taskId } = req.params;
     const { code, projectFiles, entryFile, rawCommand } = req.body;
 
-    const task = await prisma.skillTask.findUnique({
-      where: { id: taskId },
-      include: { skill: true },
-    });
-    if (!task) {
-      return res.status(404).json({ success: false, message: 'Task not found.' });
+    let skillSlug = null;
+    const cached = TASK_SKILL_SLUG_CACHE.get(taskId);
+    if (cached && cached.expiresAt > Date.now()) {
+      skillSlug = cached.slug;
+    } else {
+      const task = await prisma.skillTask.findUnique({
+        where: { id: taskId },
+        select: { id: true, skill: { select: { slug: true } } },
+      });
+      if (!task) {
+        return res.status(404).json({ success: false, message: 'Task not found.' });
+      }
+      skillSlug = task.skill.slug;
+      TASK_SKILL_SLUG_CACHE.set(taskId, { slug: skillSlug, expiresAt: Date.now() + 2 * 60 * 1000 });
     }
 
     const session = await startInteractiveSession({
       userId: req.user.id,
       taskId,
-      skillSlug: task.skill.slug,
+      skillSlug,
       files: Array.isArray(projectFiles) ? projectFiles : [],
       code: code || '',
       entryFile: entryFile || 'main.py',

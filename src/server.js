@@ -4,6 +4,7 @@ import app from './app.js';
 import { config } from './config/index.js';
 import prisma from './database/prisma.js';
 import { activeExecutionsMap } from './services/isolatedExecutionWorker.js';
+import { startExecutionReaper } from './services/executionQueueService.js';
 
 const freePortIfOccupied = (port) => {
   try {
@@ -79,6 +80,9 @@ const startServer = async () => {
     }
 
     const server = await bindServerWithRetry(config.port, 2);
+    server.keepAliveTimeout = 65000;
+    server.headersTimeout = 66000;
+    startExecutionReaper();
 
     // WebSocket upgrade proxy for active preview servers (e.g. Streamlit /_stcore/stream, Gradio)
     server.on('upgrade', (req, socket, head) => {

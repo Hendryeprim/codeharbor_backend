@@ -10,6 +10,8 @@ import {
   executeDataAnalystPython,
   inspectPowerBiFile,
 } from './dataAnalystExecutionService.js';
+import { isCommandAvailable, getSystemPythonCommand } from './pythonEnvService.js';
+import { runWithExecutionSlot } from './executionQueueService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -296,21 +298,10 @@ const executeSql = async (sqlCode, timeoutMs = 8000, { dbPath = ':memory:', rese
 };
 
 /**
- * Check if a command is available on host system
+ * Execute isolated process with bounded concurrency slot, timeout, and strict environment containment
  */
-const isCommandAvailable = (cmd) => {
-  return new Promise((resolve) => {
-    const check = spawn(os.platform() === 'win32' ? `where ${cmd}` : `which ${cmd}`, { shell: true });
-    check.on('close', (code) => resolve(code === 0));
-    check.on('error', () => resolve(false));
-  });
-};
-
-/**
- * Execute isolated process with timeout and strict environment containment
- */
-const runIsolatedProcess = ({ command, args = [], cwd, timeoutMs = 8000, input = '' }) => {
-  return new Promise((resolve) => {
+const runIsolatedProcess = ({ command, args = [], cwd, timeoutMs = 8000, input = '' }) =>
+  runWithExecutionSlot(() => new Promise((resolve) => {
     const startTime = Date.now();
     let stdout = '';
     let stderr = '';
@@ -329,6 +320,8 @@ const runIsolatedProcess = ({ command, args = [], cwd, timeoutMs = 8000, input =
       PYTHONIOENCODING: 'utf-8',
       PYTHONUTF8: '1',
       MPLBACKEND: 'Agg',
+      PIP_DISABLE_PIP_VERSION_CHECK: '1',
+      PIP_NO_INPUT: '1',
       STREAMLIT_SERVER_HEADLESS: 'true',
       STREAMLIT_BROWSER_GATHER_USAGE_STATS: 'false',
       STREAMLIT_LOGGER_LEVEL: 'error',
@@ -414,19 +407,9 @@ const runIsolatedProcess = ({ command, args = [], cwd, timeoutMs = 8000, input =
         });
       }
     });
-  });
-};
+  }));
 
-const getPythonCommand = async () => {
-  if (os.platform() !== 'win32') {
-    if (await isCommandAvailable('python3')) return 'python3';
-    if (await isCommandAvailable('python')) return 'python';
-    return 'python3';
-  }
-  if (await isCommandAvailable('python')) return 'python';
-  if (await isCommandAvailable('python3')) return 'python3';
-  return 'python';
-};
+const getPythonCommand = async () => (await getSystemPythonCommand()) || 'python3';
 
 export const detectLanguageFromFilename = (filename = '', fallback = 'python') => {
   const lower = String(filename || '').replace(/\\/g, '/').toLowerCase().trim();

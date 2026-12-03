@@ -32,6 +32,7 @@ BigInt.prototype.toJSON = function () {
 };
 
 const app = express();
+app.set('trust proxy', 1);
 
 // Security Middleware
 app.use(
@@ -66,7 +67,7 @@ app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 // Rate limiter for authentication routes
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 100, // limit each IP to 100 requests per windowMs
+  max: 600, // allow concurrent employees behind shared NAT/proxy without false lockouts
   standardHeaders: true,
   legacyHeaders: false,
   message: {

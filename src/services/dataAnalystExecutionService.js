@@ -3,6 +3,7 @@ import path from 'path';
 import os from 'os';
 import { spawn } from 'child_process';
 import { getSystemPythonCommand, buildSafeEnv } from './pythonEnvService.js';
+import { runWithExecutionSlot } from './executionQueueService.js';
 
 const EXCEL_EXTENSIONS = new Set(['.xlsx', '.xlsm', '.xls', '.xlsb', '.csv']);
 const POWERBI_EXTENSIONS = new Set(['.pbix', '.pbit', '.dax', '.pq', '.pbip', '.bim', '.tmdl', '.pbir']);
@@ -25,16 +26,17 @@ export const isPowerBiFile = (filename = '') => {
   return false;
 };
 
-const runPythonInline = async ({ pythonBin, cwd, script, args = [], timeoutMs = 15000 }) => {
-  const startTime = Date.now();
-  const resolvedPython = pythonBin || (await getSystemPythonCommand()) || 'python3';
-  const safeCwd = cwd && fs.existsSync(cwd) ? cwd : os.tmpdir();
-  const env = buildSafeEnv(safeCwd);
+const runPythonInline = ({ pythonBin, cwd, script, args = [], timeoutMs = 15000 }) =>
+  runWithExecutionSlot(async () => {
+    const startTime = Date.now();
+    const resolvedPython = pythonBin || (await getSystemPythonCommand()) || 'python3';
+    const safeCwd = cwd && fs.existsSync(cwd) ? cwd : os.tmpdir();
+    const env = buildSafeEnv(safeCwd);
 
-  const reportTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch_vr_'));
-  const reportPath = path.join(reportTmpDir, 'report.json');
+    const reportTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ch_vr_'));
+    const reportPath = path.join(reportTmpDir, 'report.json');
 
-  return new Promise((resolve) => {
+    return new Promise((resolve) => {
     const child = spawn(resolvedPython, ['-u', '-c', script, ...args, reportPath], {
       cwd: safeCwd,
       env,
@@ -123,7 +125,7 @@ const runPythonInline = async ({ pythonBin, cwd, script, args = [], timeoutMs = 
       /* ignore */
     }
   });
-};
+  });
 
 const materializeTempFileIfNeeded = ({ filePath, content, isBinary, contentBase64, filename, fallbackExt }) => {
   if (filePath && fs.existsSync(filePath)) {

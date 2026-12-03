@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
+import crypto from 'crypto';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 
@@ -14,6 +15,17 @@ if (!fs.existsSync(WORKSPACES_ROOT)) {
 
 const VENV_CANDIDATES = ['venv', '.venv', 'env'];
 const PRESERVED_DIRS = new Set(['venv', '.venv', 'env', '.git', '__pycache__', 'node_modules']);
+
+// Fast in-memory caches to keep multi-employee concurrent runs snappy
+const WORKSPACE_FILE_HASH_CACHE = new Map(); // absPath -> sha1 signature
+const CMD_AVAIL_CACHE = new Map(); // cmd -> { ok, expiresAt }
+const CMD_AVAIL_INFLIGHT = new Map(); // cmd -> Promise<boolean>
+let SYSTEM_PYTHON_CACHE = { cmd: undefined, expiresAt: 0, inflight: null };
+const PIP_LIST_CACHE = new Map(); // cacheKey -> { data, expiresAt }
+const PIP_LIST_INFLIGHT = new Map(); // cacheKey -> Promise<object>
+
+const computeFileSignature = (bufOrStr) =>
+  `${bufOrStr.length}:${crypto.createHash('sha1').update(bufOrStr).digest('hex')}`;
 
 /**
  * Sanitize IDs to safe directory names
@@ -32,11 +44,13 @@ export const getTaskWorkspaceDir = (userId, taskId) => {
 };
 
 /**
- * Sync project files from frontend into the persistent workspace without overwriting venv/.git
+ * Sync project files from frontend into the persistent workspace without overwriting venv/.git.
+ * Uses SHA-1 content hash cache to skip unchanged files cleanly (avoids blocking disk I/O under concurrent load).
  */
 export const syncWorkspaceFiles = (workspaceDir, files = []) => {
   if (!Array.isArray(files) || files.length === 0) return;
 
+  const rootResolved = path.resolve(workspaceDir);
   for (const f of files) {
     const rel = String(f.filename || f.path || '')
       .replace(/\\/g, '/')
@@ -45,15 +59,28 @@ export const syncWorkspaceFiles = (workspaceDir, files = []) => {
     const firstSeg = rel.split('/')[0];
     if (PRESERVED_DIRS.has(firstSeg)) continue;
 
-    const fullPath = path.join(workspaceDir, rel);
-    const resolved = path.resolve(fullPath);
-    if (!resolved.startsWith(path.resolve(workspaceDir))) continue;
+    const resolved = path.resolve(path.join(rootResolved, rel));
+    if (!resolved.startsWith(rootResolved)) continue;
+
+    let data;
+    if (f.isBinary && typeof f.contentBase64 === 'string') {
+      data = Buffer.from(f.contentBase64, 'base64');
+    } else if (typeof f.content === 'string') {
+      data = Buffer.from(f.content, 'utf8');
+    } else {
+      continue;
+    }
+
+    const sig = computeFileSignature(data);
+    if (WORKSPACE_FILE_HASH_CACHE.get(resolved) === sig && fs.existsSync(resolved)) {
+      continue;
+    }
 
     fs.mkdirSync(path.dirname(resolved), { recursive: true });
-    if (f.isBinary && typeof f.contentBase64 === 'string') {
-      fs.writeFileSync(resolved, Buffer.from(f.contentBase64, 'base64'));
-    } else if (typeof f.content === 'string') {
-      fs.writeFileSync(resolved, f.content, 'utf8');
+    fs.writeFileSync(resolved, data);
+    WORKSPACE_FILE_HASH_CACHE.set(resolved, sig);
+    if (WORKSPACE_FILE_HASH_CACHE.size > 10000) {
+      WORKSPACE_FILE_HASH_CACHE.clear();
     }
   }
 };
@@ -78,28 +105,66 @@ export const resolveSafeCwd = (workspaceDir, currentRelCwd = '', target = '') =>
 };
 
 /**
- * Check if a command is available on host
+ * Check if a command is available on host (cached + inflight deduplicated)
  */
-export const isCommandAvailable = (cmd) =>
-  new Promise((resolve) => {
+export const isCommandAvailable = (cmd) => {
+  const cached = CMD_AVAIL_CACHE.get(cmd);
+  if (cached && cached.expiresAt > Date.now()) {
+    return Promise.resolve(cached.ok);
+  }
+  if (CMD_AVAIL_INFLIGHT.has(cmd)) {
+    return CMD_AVAIL_INFLIGHT.get(cmd);
+  }
+
+  const probe = new Promise((resolve) => {
     const check = spawn(os.platform() === 'win32' ? `where ${cmd}` : `which ${cmd}`, { shell: true });
-    check.on('close', (code) => resolve(code === 0));
-    check.on('error', () => resolve(false));
+    check.on('close', (code) => {
+      const ok = code === 0;
+      CMD_AVAIL_CACHE.set(cmd, { ok, expiresAt: Date.now() + 5 * 60 * 1000 });
+      CMD_AVAIL_INFLIGHT.delete(cmd);
+      resolve(ok);
+    });
+    check.on('error', () => {
+      CMD_AVAIL_CACHE.set(cmd, { ok: false, expiresAt: Date.now() + 60 * 1000 });
+      CMD_AVAIL_INFLIGHT.delete(cmd);
+      resolve(false);
+    });
   });
 
+  CMD_AVAIL_INFLIGHT.set(cmd, probe);
+  return probe;
+};
+
 /**
- * Find system Python command
+ * Find system Python command (cached + inflight deduplicated)
  */
 export const getSystemPythonCommand = async () => {
-  if (os.platform() !== 'win32') {
-    if (await isCommandAvailable('python3')) return 'python3';
-    if (await isCommandAvailable('python')) return 'python';
-    return null;
+  if (SYSTEM_PYTHON_CACHE.expiresAt > Date.now() && SYSTEM_PYTHON_CACHE.cmd !== undefined) {
+    return SYSTEM_PYTHON_CACHE.cmd;
   }
-  if (await isCommandAvailable('python')) return 'python';
-  if (await isCommandAvailable('python3')) return 'python3';
-  if (await isCommandAvailable('py')) return 'py';
-  return null;
+  if (SYSTEM_PYTHON_CACHE.inflight) {
+    return SYSTEM_PYTHON_CACHE.inflight;
+  }
+
+  SYSTEM_PYTHON_CACHE.inflight = (async () => {
+    let resolved = null;
+    if (os.platform() !== 'win32') {
+      if (await isCommandAvailable('python3')) resolved = 'python3';
+      else if (await isCommandAvailable('python')) resolved = 'python';
+    } else {
+      if (await isCommandAvailable('python')) resolved = 'python';
+      else if (await isCommandAvailable('python3')) resolved = 'python3';
+      else if (await isCommandAvailable('py')) resolved = 'py';
+    }
+    SYSTEM_PYTHON_CACHE = {
+      cmd: resolved,
+      expiresAt: Date.now() + (resolved ? 5 * 60 * 1000 : 30 * 1000),
+      inflight: null,
+    };
+    return resolved;
+  })();
+
+  return SYSTEM_PYTHON_CACHE.inflight;
 };
 
 /**
@@ -165,6 +230,7 @@ export const buildSafeEnv = (workspaceDir, venvInfo = null) => {
     PYTHONUTF8: '1',
     MPLBACKEND: 'Agg',
     PIP_DISABLE_PIP_VERSION_CHECK: '1',
+    PIP_NO_INPUT: '1',
     STREAMLIT_SERVER_HEADLESS: 'true',
     STREAMLIT_BROWSER_GATHER_USAGE_STATS: 'false',
     STREAMLIT_LOGGER_LEVEL: 'error',
@@ -342,41 +408,71 @@ export const satisfiesConstraint = (installedVersion, constraint) => {
   return true;
 };
 
+export const invalidatePackageCache = (venvDir = null) => {
+  if (venvDir) {
+    PIP_LIST_CACHE.delete(`venv:${venvDir}`);
+  } else {
+    PIP_LIST_CACHE.clear();
+  }
+};
+
 /**
- * Query installed packages inside the active venv (or system python if no venv)
+ * Query installed packages inside the active venv (or system python if no venv).
+ * Cached & inflight-deduplicated so multiple concurrent workspace opens don't spawn redundant pip processes.
  */
 export const getInstalledPackages = async (workspaceDir, venvInfo) => {
-  const env = buildSafeEnv(workspaceDir, venvInfo);
-  let pyCmd = venvInfo?.exists ? venvInfo.pythonPath : await getSystemPythonCommand();
-  if (!pyCmd) {
-    return { available: false, error: 'Python interpreter not found.', packages: [] };
+  const cacheKey = venvInfo?.exists && venvInfo.venvDir ? `venv:${venvInfo.venvDir}` : 'global';
+  const ttlMs = venvInfo?.exists ? 30 * 1000 : 60 * 1000;
+
+  const cached = PIP_LIST_CACHE.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
   }
 
-  const res = await execInternal(pyCmd, ['-m', 'pip', 'list', '--format=json'], workspaceDir, env, 20000);
-  if (!res.success) {
-    return {
-      available: false,
-      error: res.stderr || 'Pip is not installed or unavailable in this environment.',
-      packages: [],
-    };
+  if (PIP_LIST_INFLIGHT.has(cacheKey)) {
+    return PIP_LIST_INFLIGHT.get(cacheKey);
   }
 
-  try {
-    const parsed = JSON.parse(res.stdout || '[]');
-    return {
-      available: true,
-      error: null,
-      packages: Array.isArray(parsed)
-        ? parsed.map((p) => ({
-            name: p.name,
-            normalizedName: String(p.name).toLowerCase().replace(/[-_.]+/g, '-'),
-            version: p.version,
-          }))
-        : [],
-    };
-  } catch {
-    return { available: false, error: 'Failed to parse pip list output.', packages: [] };
-  }
+  const probe = (async () => {
+    const env = buildSafeEnv(workspaceDir, venvInfo);
+    const pyCmd = venvInfo?.exists ? venvInfo.pythonPath : await getSystemPythonCommand();
+    if (!pyCmd) {
+      return { available: false, error: 'Python interpreter not found.', packages: [] };
+    }
+
+    const res = await execInternal(pyCmd, ['-m', 'pip', 'list', '--format=json'], workspaceDir, env, 20000);
+    if (!res.success) {
+      return {
+        available: false,
+        error: res.stderr || 'Pip is not installed or unavailable in this environment.',
+        packages: [],
+      };
+    }
+
+    try {
+      const parsed = JSON.parse(res.stdout || '[]');
+      const result = {
+        available: true,
+        error: null,
+        packages: Array.isArray(parsed)
+          ? parsed.map((p) => ({
+              name: p.name,
+              normalizedName: String(p.name).toLowerCase().replace(/[-_.]+/g, '-'),
+              version: p.version,
+            }))
+          : [],
+      };
+      PIP_LIST_CACHE.set(cacheKey, { data: result, expiresAt: Date.now() + ttlMs });
+      return result;
+    } catch {
+      return { available: false, error: 'Failed to parse pip list output.', packages: [] };
+    }
+  })().finally(() => {
+    PIP_LIST_INFLIGHT.delete(cacheKey);
+  });
+
+  PIP_LIST_INFLIGHT.set(cacheKey, probe);
+  return probe;
 };
 
 /**

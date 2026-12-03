@@ -17,7 +17,10 @@ import {
   detectVenv,
   buildSafeEnv,
   getSystemPythonCommand,
+  isCommandAvailable,
+  invalidatePackageCache,
 } from './pythonEnvService.js';
+import { acquireExecutionSlot } from './executionQueueService.js';
 
 const SESSIONS = new Map();
 const WORKSPACE_CWDS = new Map(); // key: `${userId}_${taskId}` -> relative cwd string
@@ -78,17 +81,12 @@ const isStreamlitFileContent = (absPath, fallbackContent = '') => {
   }
 };
 
-const isCommandAvailable = (cmd) =>
-  new Promise((resolve) => {
-    const check = spawn(os.platform() === 'win32' ? `where ${cmd}` : `which ${cmd}`, { shell: true });
-    check.on('close', (code) => resolve(code === 0));
-    check.on('error', () => resolve(false));
-  });
-
 const cleanupSession = (sessionId) => {
   const session = SESSIONS.get(sessionId);
   if (!session) return;
   if (session.timer) clearTimeout(session.timer);
+  session.releaseSlot?.();
+  session.releaseSlot = null;
   try {
     if (session.child && !session.closed) {
       if (os.platform() === 'win32') {
@@ -782,12 +780,26 @@ export const startInteractiveSession = async ({
   const safeEnv = buildSafeEnv(workspaceDir, venv);
   const sessionId = `term_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
 
-  const child = spawn(command, [], {
-    cwd: absCwd,
-    env: safeEnv,
-    shell: true,
-    windowsHide: true,
-  });
+  // Clean up any lingering unfinished non-server session for the same user+task before launching
+  for (const [oldId, oldSess] of SESSIONS.entries()) {
+    if (oldSess.userId === userId && oldSess.workspaceDir === workspaceDir && !oldSess.closed && !oldSess.detachedServer) {
+      cleanupSession(oldId);
+    }
+  }
+
+  const releaseSlot = await acquireExecutionSlot();
+  let child;
+  try {
+    child = spawn(command, [], {
+      cwd: absCwd,
+      env: safeEnv,
+      shell: true,
+      windowsHide: true,
+    });
+  } catch (err) {
+    releaseSlot();
+    throw err;
+  }
 
   const session = {
     id: sessionId,
@@ -795,6 +807,7 @@ export const startInteractiveSession = async ({
     workspaceDir,
     relCwd,
     child,
+    releaseSlot,
     res: null,
     buffer: [],
     closed: false,
@@ -838,9 +851,14 @@ export const startInteractiveSession = async ({
   });
 
   child.on('close', (code) => {
+    session.releaseSlot?.();
+    session.releaseSlot = null;
     if (session.closed) return;
     session.closed = true;
     const latestVenv = detectVenv(workspaceDir);
+    if (isEnvMutation) {
+      invalidatePackageCache(latestVenv.exists ? latestVenv.venvDir : null);
+    }
     const reqPath = path.join(workspaceDir, 'requirements.txt');
     const requirementsContent = isEnvMutation && fs.existsSync(reqPath) ? fs.readFileSync(reqPath, 'utf8') : undefined;
 
@@ -859,6 +877,8 @@ export const startInteractiveSession = async ({
   });
 
   child.on('error', (err) => {
+    session.releaseSlot?.();
+    session.releaseSlot = null;
     if (session.closed) return;
     session.closed = true;
     emitEvent(session, 'stderr', { text: `\nProcess error: ${err.message}\n` });
