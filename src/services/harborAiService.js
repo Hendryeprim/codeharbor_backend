@@ -461,14 +461,44 @@ export const answerCopilotQuestion = async ({ prompt, history = [], allProducts 
     };
   }
 
-  // 2. Greeting handling
-  if (/^(hi|hello|hey|vanakkam|hai|good\s+(morning|afternoon|evening))[\s!.,?]*$/i.test(cleanPrompt)) {
+  // 2. Casual chat / greeting / thanks handling
+  if (/^(hi+|hello+|hey+|hai+|yo|hii+|vanakkam|namaste|good\s+(morning|afternoon|evening))[\s!.,?]*$/i.test(cleanPrompt)) {
     return {
-      answer: `Hello! I am **Harbor AI Copilot**.\n\nAsk me any technical question (Python, SQL, Power BI DAX, Excel, React, Node.js, Java) or ask about our **${allProducts.length}** marketplace project(s) — for example: *"Show free projects"* or *"How do I find duplicate rows in SQL?"*.`,
-      detectedDomain: 'Assistant Greeting',
+      answer: `Hey! How can I help you today? You can ask me coding questions (SQL, Python, Power BI, Excel, React, Node.js, Java), math, general questions, or ask about projects in CoderHarbor.`,
+      detectedDomain: 'Chat',
       aiConfidence: '100%',
       matches: [],
-      provider: 'CoderHarbor Grounded Engine',
+      provider: 'CoderHarbor Chat',
+    };
+  }
+
+  if (/^(how\s+are\s+you|how\s+r\s+u|hru|epdi\s+iruka|eppadi\s+irukinga|what'?s\s+up|sup)[\s!.,?]*$/i.test(cleanPrompt)) {
+    return {
+      answer: `I'm doing great, thanks for asking! What would you like help with today?`,
+      detectedDomain: 'Chat',
+      aiConfidence: '100%',
+      matches: [],
+      provider: 'CoderHarbor Chat',
+    };
+  }
+
+  if (/^(thanks?|thank\s+you|thx|ty|ok+|okay+|cool|nice|great|super|nandri|superb)[\s!.,?]*$/i.test(cleanPrompt)) {
+    return {
+      answer: `You're welcome! Let me know anytime if you want to ask something else.`,
+      detectedDomain: 'Chat',
+      aiConfidence: '100%',
+      matches: [],
+      provider: 'CoderHarbor Chat',
+    };
+  }
+
+  if (/^(who\s+are\s+you|what\s+is\s+your\s+name|what\s+can\s+you\s+do|help)[\s!.,?]*$/i.test(cleanPrompt)) {
+    return {
+      answer: `I'm **Harbor AI**, your chat assistant on CoderHarbor.\n\nYou can chat with me about:\n- Coding & Data Analytics (Python, SQL, Power BI DAX, Excel, React, Node.js, Java)\n- Math & quick concept lookups\n- Finding free or paid projects from our **${allProducts.length}** marketplace project(s)`,
+      detectedDomain: 'Chat',
+      aiConfidence: '100%',
+      matches: [],
+      provider: 'CoderHarbor Chat',
     };
   }
 
@@ -507,11 +537,11 @@ export const answerCopilotQuestion = async ({ prompt, history = [], allProducts 
       const listText = relevantMatches
         .map((m) => {
           const stack = m.technologies.map((t) => t.name).filter(Boolean).join(', ');
-          return `- **${m.title}** (${m.isFree ? 'FREE' : `$${m.price}`}${stack ? ` • ${stack}` : ''}) — ${m.shortDescription}`;
+          return `- **${m.title}** (${m.isFree ? 'FREE' : `₹${m.price}`}${stack ? ` • ${stack}` : ''}) — ${m.shortDescription}`;
         })
         .join('\n');
       return {
-        answer: `Found **${relevantMatches.length} matching project(s)** in CoderHarbor for *"${cleanPrompt}"*:\n\n${listText}\n\nClick **Inspect** on any project below to explore its codebase or run Live Interactive Preview.`,
+        answer: `Found **${relevantMatches.length} matching project(s)** for "${cleanPrompt}":\n\n${listText}\n\nClick any project card below to view details or open its preview.`,
         detectedDomain: relevantMatches[0].category?.name || 'Marketplace Catalog',
         aiConfidence: `${relevantMatches[0].aiMatchScore}%`,
         matches: relevantMatches,
@@ -521,7 +551,7 @@ export const answerCopilotQuestion = async ({ prompt, history = [], allProducts 
 
     if (allProducts.length === 0) {
       return {
-        answer: 'There are currently **no published marketplace projects** in the catalog yet. Check back after an administrator publishes projects in Marketplace Management.',
+        answer: 'There are no published projects in CoderHarbor right now.',
         detectedDomain: 'CoderHarbor Catalog',
         aiConfidence: '100%',
         matches: [],
@@ -529,9 +559,9 @@ export const answerCopilotQuestion = async ({ prompt, history = [], allProducts 
       };
     }
 
-    const sampleTitles = allProducts.slice(0, 5).map((p) => `- **${p.title}** (${p.isFree ? 'FREE' : `$${Number(p.price)}`})`).join('\n');
+    const sampleTitles = allProducts.slice(0, 5).map((p) => `- **${p.title}** (${p.isFree ? 'FREE' : `₹${Number(p.price)}`})`).join('\n');
     return {
-      answer: `No exact catalog match was found for *"${cleanPrompt}"*, but here are available CoderHarbor projects (**${allProducts.length} total**):\n\n${sampleTitles}`,
+      answer: `I didn't find an exact match for "${cleanPrompt}", but here are the available projects (**${allProducts.length} total**):\n\n${sampleTitles}`,
       detectedDomain: 'CoderHarbor Catalog',
       aiConfidence: '85%',
       matches: scored.slice(0, 3).map((p) => ({ ...p, aiMatchScore: Math.max(70, p.aiMatchScore) })),
@@ -568,7 +598,7 @@ export const answerCopilotQuestion = async ({ prompt, history = [], allProducts 
   if (relevantMatches.length > 0) {
     const names = relevantMatches.map((m) => `- **${m.title}** — ${m.shortDescription}`).join('\n');
     return {
-      answer: `Here is what matches *"${cleanPrompt}"* in the CoderHarbor catalog:\n\n${names}`,
+      answer: `Here is what matches "${cleanPrompt}" in CoderHarbor:\n\n${names}`,
       detectedDomain: relevantMatches[0].category?.name || 'Marketplace Catalog',
       aiConfidence: `${relevantMatches[0].aiMatchScore}%`,
       matches: relevantMatches,
@@ -577,10 +607,10 @@ export const answerCopilotQuestion = async ({ prompt, history = [], allProducts 
   }
 
   return {
-    answer: `I didn't find an exact built-in answer or matching project for *"${cleanPrompt}"* yet.\n\n**Tip for full open-ended AI answers across any topic or language:** Add a ` + '`GEMINI_API_KEY`' + ` (or ` + '`OPENAI_API_KEY`' + ` / ` + '`GROQ_API_KEY`' + `) to your server \`backend/.env\` and restart the backend — Harbor AI Copilot will automatically use that live AI model for every question.`,
+    answer: `I don't have an exact built-in answer for "${cleanPrompt}" in offline mode yet.\n\nYou can ask me about **SQL, Power BI DAX, Excel, Python, React, Node.js, Java**, math calculations, or CoderHarbor projects. (For unlimited open-ended AI chat on any topic, add ` + '`GEMINI_API_KEY`' + ` or ` + '`OPENAI_API_KEY`' + ` to ` + '`backend/.env`' + `.)`,
     detectedDomain: 'General Query',
     aiConfidence: 'N/A',
     matches: [],
-    provider: 'CoderHarbor Grounded Engine',
+    provider: 'CoderHarbor Chat',
   };
 };
