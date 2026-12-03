@@ -241,6 +241,7 @@ export const getAllEmployees = async (req, res, next) => {
         employeeId: p.employeeId,
         name: p.user.name,
         email: p.user.email,
+        phone: p.user.phone || '',
         department: p.department,
         designation: p.designation,
         primarySkill: p.primarySkill,
@@ -455,6 +456,7 @@ export const getEmployeeById = async (req, res, next) => {
         employeeId: profile.employeeId,
         name: profile.user.name,
         email: profile.user.email,
+        phone: profile.user.phone || '',
         department: profile.department,
         designation: profile.designation,
         primarySkill: profile.primarySkill,
@@ -490,35 +492,115 @@ export const getEmployeeById = async (req, res, next) => {
 export const updateEmployee = async (req, res, next) => {
   try {
     const { id } = req.params;
-    const { department, designation, primarySkill, status, password } = req.body;
+    const {
+      employeeId,
+      name,
+      email,
+      phone,
+      department,
+      designation,
+      primarySkill,
+      joiningDate,
+      status,
+      password,
+    } = req.body;
 
     const profile = await prisma.employeeProfile.findUnique({
       where: { id },
+      include: { user: true },
     });
     if (!profile) {
       return res.status(404).json({ success: false, message: 'Employee profile not found.' });
     }
 
-    const data = {};
-    if (department !== undefined) data.department = department.trim();
-    if (designation !== undefined) data.designation = designation.trim();
-    if (primarySkill !== undefined) data.primarySkill = primarySkill.trim();
+    const userUpdateData = {};
+    const profileUpdateData = {};
+
+    if (employeeId !== undefined) {
+      const cleanEmpId = String(employeeId).trim();
+      if (!cleanEmpId) {
+        return res.status(400).json({ success: false, message: 'Employee ID cannot be empty.' });
+      }
+      if (cleanEmpId !== profile.employeeId) {
+        const existingEmpId = await prisma.employeeProfile.findFirst({
+          where: { employeeId: cleanEmpId, id: { not: id } },
+        });
+        if (existingEmpId) {
+          return res.status(400).json({ success: false, message: `Employee ID "${cleanEmpId}" is already in use.` });
+        }
+        profileUpdateData.employeeId = cleanEmpId;
+      }
+    }
+
+    if (name !== undefined) {
+      const cleanName = String(name).trim();
+      if (!cleanName) {
+        return res.status(400).json({ success: false, message: 'Employee name cannot be empty.' });
+      }
+      userUpdateData.name = cleanName;
+    }
+
+    if (email !== undefined) {
+      const cleanEmail = String(email).trim().toLowerCase();
+      if (!cleanEmail) {
+        return res.status(400).json({ success: false, message: 'Email address cannot be empty.' });
+      }
+      if (cleanEmail !== profile.user.email.toLowerCase()) {
+        const existingEmail = await prisma.user.findFirst({
+          where: { email: cleanEmail, id: { not: profile.userId } },
+        });
+        if (existingEmail) {
+          return res.status(400).json({ success: false, message: `Email "${cleanEmail}" is already registered.` });
+        }
+        userUpdateData.email = cleanEmail;
+      }
+    }
+
+    if (phone !== undefined) {
+      userUpdateData.phone = String(phone).trim() || null;
+    }
+
+    if (department !== undefined) {
+      profileUpdateData.department = String(department).trim();
+    }
+    if (designation !== undefined) {
+      profileUpdateData.designation = String(designation).trim();
+    }
+    if (primarySkill !== undefined) {
+      profileUpdateData.primarySkill = String(primarySkill).trim();
+    }
+    if (joiningDate !== undefined && String(joiningDate).trim()) {
+      const parsedDate = new Date(joiningDate);
+      if (!Number.isNaN(parsedDate.getTime())) {
+        profileUpdateData.joiningDate = parsedDate;
+      }
+    }
     if (status !== undefined) {
-      data.status = status;
-      // Also sync User status
-      await prisma.user.update({
-        where: { id: profile.userId },
-        data: { status: status === 'DISABLED' ? 'RESTRICTED' : 'ACTIVE' },
-      });
+      profileUpdateData.status = status;
+      userUpdateData.status = status === 'DISABLED' ? 'RESTRICTED' : 'ACTIVE';
     }
 
     // Update password if provided
+    let passwordReset = false;
     if (password && typeof password === 'string' && password.trim().length > 0) {
-      const passwordHash = await bcrypt.hash(password.trim(), 10);
+      if (password.trim().length < 6) {
+        return res.status(400).json({
+          success: false,
+          message: 'New password must be at least 6 characters long.',
+        });
+      }
+      userUpdateData.passwordHash = await bcrypt.hash(password.trim(), 10);
+      passwordReset = true;
+    }
+
+    if (Object.keys(userUpdateData).length > 0) {
       await prisma.user.update({
         where: { id: profile.userId },
-        data: { passwordHash },
+        data: userUpdateData,
       });
+    }
+
+    if (passwordReset) {
       await createAuditLog({
         userId: req.user.id,
         action: 'EMPLOYEE_PASSWORD_RESET',
@@ -531,7 +613,18 @@ export const updateEmployee = async (req, res, next) => {
 
     const updated = await prisma.employeeProfile.update({
       where: { id },
-      data,
+      data: profileUpdateData,
+      include: {
+        user: {
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            phone: true,
+            status: true,
+          },
+        },
+      },
     });
 
     await createAuditLog({
@@ -539,7 +632,13 @@ export const updateEmployee = async (req, res, next) => {
       action: 'EMPLOYEE_UPDATED',
       entity: 'EmployeeProfile',
       entityId: id,
-      details: data,
+      details: {
+        ...profileUpdateData,
+        ...(userUpdateData.name ? { name: userUpdateData.name } : {}),
+        ...(userUpdateData.email ? { email: userUpdateData.email } : {}),
+        ...(userUpdateData.phone !== undefined ? { phone: userUpdateData.phone } : {}),
+        ...(passwordReset ? { passwordReset: true } : {}),
+      },
       ipAddress: req.ip,
     });
 
