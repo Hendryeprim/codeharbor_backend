@@ -1062,24 +1062,29 @@ export const getAdminSkills = async (req, res, next) => {
     });
 
     // If no skills exist yet, auto-create the core foundational skills
-    if (!skills || skills.length === 0) {
-      const coreSkills = [
-        { name: 'Python', slug: 'python', description: 'Python programming & problem solving' },
-        { name: 'Java', slug: 'java', description: 'Java object-oriented application development' },
-        { name: 'SQL', slug: 'sql', description: 'Relational database queries & data management' },
-        { name: 'PL/SQL', slug: 'plsql', description: 'Procedural SQL, stored procedures, cursors, triggers, and packages' },
-        { name: 'Data Analysis', slug: 'data-analysis', description: 'Data analytics, reporting, and metrics' },
-        { name: 'Software Testing', slug: 'software-testing', description: 'Quality assurance, test cases, and validation' },
-        { name: 'Gen AI', slug: 'gen-ai', description: 'Generative AI, Large Language Models (LLMs), Prompt Engineering, RAG, and AI Agent workflows' },
-      ];
-      for (const s of coreSkills) {
-        await prisma.skill.upsert({
-          where: { slug: s.slug },
-          update: {},
-          create: { name: s.name, slug: s.slug, description: s.description },
-        }).catch(() => {});
-      }
+    const coreSkills = [
+      { name: 'Data Analysis', slug: 'data-analysis', description: 'Data analytics, reporting, and metrics' },
+      { name: 'Gen AI', slug: 'gen-ai', description: 'Generative AI, Large Language Models (LLMs), Prompt Engineering, RAG, and AI Agent workflows' },
+      { name: 'Java', slug: 'java', description: 'Java object-oriented application development' },
+      { name: 'PL/SQL', slug: 'plsql', description: 'Procedural SQL, stored procedures, cursors, triggers, and packages' },
+      { name: 'Python', slug: 'python', description: 'Python programming & problem solving' },
+      { name: 'Software Testing', slug: 'software-testing', description: 'Quality assurance, test cases, and validation' },
+      { name: 'SQL', slug: 'sql', description: 'Relational database queries & data management' },
+    ];
 
+    let addedMissing = false;
+    for (const coreSkill of coreSkills) {
+      if (!skills || !skills.find((s) => s.slug === coreSkill.slug)) {
+        await prisma.skill.upsert({
+          where: { slug: coreSkill.slug },
+          update: {},
+          create: coreSkill,
+        }).catch(() => {});
+        addedMissing = true;
+      }
+    }
+
+    if (addedMissing) {
       skills = await prisma.skill.findMany({
         orderBy: { name: 'asc' },
         include: {
@@ -1093,47 +1098,6 @@ export const getAdminSkills = async (req, res, next) => {
           },
         },
       });
-    } else {
-      // Ensure Gen AI and PL/SQL skills exist as clean empty tracks if not present yet
-      const ensuredTracks = [
-        {
-          name: 'Gen AI',
-          slug: 'gen-ai',
-          description: 'Generative AI, Large Language Models (LLMs), Prompt Engineering, and AI Agents',
-        },
-        {
-          name: 'PL/SQL',
-          slug: 'plsql',
-          description: 'Procedural SQL, stored procedures, cursors, triggers, and packages',
-        },
-      ];
-      let addedMissing = false;
-      for (const track of ensuredTracks) {
-        if (!skills.find((s) => s.slug === track.slug)) {
-          await prisma.skill.upsert({
-            where: { slug: track.slug },
-            update: {},
-            create: track,
-          }).catch(() => {});
-          addedMissing = true;
-        }
-      }
-
-      if (addedMissing) {
-        skills = await prisma.skill.findMany({
-          orderBy: { name: 'asc' },
-          include: {
-            tasks: true,
-            employeeTracks: {
-              include: {
-                employeeProfile: {
-                  include: { user: { select: { id: true, name: true, email: true } } },
-                },
-              },
-            },
-          },
-        });
-      }
     }
 
     const formatted = skills.map((s) => ({
