@@ -1,19 +1,18 @@
 import prisma from '../database/prisma.js';
+import { answerCopilotQuestion } from '../services/harborAiService.js';
 
 export const matchProjectWithAI = async (req, res, next) => {
   try {
-    const { prompt = '', budget, techStack = [], projectType } = req.body;
+    const { prompt = '', budget, techStack = [], projectType, history = [] } = req.body;
 
-    if (!prompt.trim()) {
+    if (!prompt || !String(prompt).trim()) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide a project description or requirement prompt for AI analysis.',
+        message: 'Please provide a question or prompt for Harbor AI.',
       });
     }
 
-    const cleanPrompt = prompt.toLowerCase();
-
-    // Fetch published projects with categories & technologies
+    // Fetch published projects with categories & technologies for grounded catalog answers
     const allProducts = await prisma.product.findMany({
       where: { status: 'PUBLISHED' },
       include: {
@@ -24,64 +23,25 @@ export const matchProjectWithAI = async (req, res, next) => {
       },
     });
 
-    // Semantic keyword scoring system
-    const scoredProducts = allProducts.map((p) => {
-      let score = 50; // base score
-      const titleLower = p.title.toLowerCase();
-      const descLower = (p.shortDescription + ' ' + p.fullDescription).toLowerCase();
-      const catLower = p.category ? p.category.name.toLowerCase() : '';
-      const techNames = p.technologies.map((t) => t.technology.name.toLowerCase());
-
-      // Prompt matching
-      const words = cleanPrompt.split(/\s+/).filter((w) => w.length > 2);
-      words.forEach((w) => {
-        if (titleLower.includes(w)) score += 12;
-        if (descLower.includes(w)) score += 6;
-        if (catLower.includes(w)) score += 10;
-        if (techNames.some((t) => t.includes(w))) score += 15;
-      });
-
-      // Filter matches
-      if (projectType && p.productType === projectType) score += 10;
-      if (Array.isArray(techStack) && techStack.length > 0) {
-        techStack.forEach((t) => {
-          if (techNames.includes(t.toLowerCase())) score += 12;
-        });
-      }
-
-      // Budget preference
-      if (budget === 'free' && p.isFree) score += 20;
-      if (budget === 'paid' && !p.isFree) score += 10;
-
-      const matchPercentage = Math.min(99, Math.max(65, Math.round(score)));
-
-      return {
-        ...p,
-        price: Number(p.price),
-        technologies: p.technologies.map((t) => t.technology),
-        aiMatchScore: matchPercentage,
-      };
+    const result = await answerCopilotQuestion({
+      prompt: String(prompt),
+      history: Array.isArray(history) ? history : [],
+      allProducts,
+      options: { budget, techStack, projectType },
     });
 
-    // Sort by AI score
-    scoredProducts.sort((a, b) => b.aiMatchScore - a.aiMatchScore);
-    const topMatches = scoredProducts.slice(0, 4);
-
-    // Generate intelligent AI roadmap & insights
     const aiInsight = {
-      detectedDomain: topMatches[0]?.category?.name || 'Full-Stack Modern SaaS',
-      recommendedArchitecture: 'Decoupled Client-Server with PostgreSQL, Prisma ORM, and REST/GraphQL APIs',
-      securityProfile: 'Zero-Trust Role-Based Authorization, JWT stateless tokens, and Private Storage Isolation',
-      estimatedDeploymentTime: 'Under 15 minutes via automated Docker scripts',
-      aiConfidence: topMatches[0]?.aiMatchScore ? `${topMatches[0].aiMatchScore}%` : '96%',
-      summary: `Based on your request "${prompt.slice(0, 80)}${prompt.length > 80 ? '...' : ''}", Harbor AI identified the optimal architectural match with enterprise PostgreSQL schema, clean component separation, and production-ready modules.`,
+      detectedDomain: result.detectedDomain || 'Harbor AI Assistant',
+      aiConfidence: result.aiConfidence || '95%',
+      provider: result.provider || 'harbor-engine',
+      summary: result.answer,
     };
 
     res.status(200).json({
       success: true,
       query: prompt,
       aiInsight,
-      matches: topMatches,
+      matches: Array.isArray(result.matches) ? result.matches : [],
     });
   } catch (error) {
     next(error);
