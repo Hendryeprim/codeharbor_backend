@@ -805,7 +805,7 @@ export const sendAdminMessage = async (req, res, next) => {
     }
 
     const admins = await prisma.user.findMany({
-      where: { role: 'ADMIN', isActive: true },
+      where: { role: 'ADMIN', status: 'ACTIVE' },
       select: { id: true, name: true },
     });
     if (admins.length === 0) {
