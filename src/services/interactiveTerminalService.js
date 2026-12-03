@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { spawn } from 'child_process';
-import { detectLanguageFromFilename, executeCodeSnippet } from './codeExecutionService.js';
+import { detectLanguageFromFilename, executeCodeSnippet, buildJavaProjectRunPlan } from './codeExecutionService.js';
 import {
   executeExcelOrCsv,
   executeJupyterNotebook,
@@ -572,12 +572,10 @@ export const startInteractiveSession = async ({
     if (detected === 'javascript') {
       command = `node "${safeEntry}"`;
     } else if (detected === 'java') {
+      const plan = buildJavaProjectRunPlan(workspaceDir, safeEntry, files);
       const hasJava = await isCommandAvailable('javac');
       if (!hasJava) {
-        const targetFile = Array.isArray(files)
-          ? files.find((f) => (f.filename || f.path || '').replace(/\\/g, '/') === safeEntry)
-          : null;
-        const javaRes = await executeCodeSnippet({ language: 'java', code: targetFile?.content ?? code });
+        const javaRes = await executeCodeSnippet({ language: 'java', code: plan.mainContent || '' });
         return createImmediateSession({
           userId,
           workspaceDir,
@@ -589,10 +587,7 @@ export const startInteractiveSession = async ({
           exitCode: javaRes.exitCode ?? 0,
         });
       }
-      const entryDir = path.dirname(safeEntry);
-      const className = path.basename(safeEntry, '.java');
-      const cp = entryDir && entryDir !== '.' ? `-cp "${entryDir}"` : '';
-      command = `javac "${safeEntry}" && java ${cp} ${className}`.trim();
+      command = `${plan.compileCmd} && ${plan.runCmd}`;
     } else {
       const entryAbs = path.join(workspaceDir, safeEntry);
       const targetFile = Array.isArray(files)

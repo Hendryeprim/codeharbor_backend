@@ -759,25 +759,22 @@ export const executeMultiFileProject = async ({
     }
 
     if (detected === 'java') {
-      const target = files.find((f) => (f.filename || '').replace(/\\/g, '/') === safeEntry);
+      const plan = buildJavaProjectRunPlan(workDir, safeEntry, files);
       const hasJava = await isCommandAvailable('javac');
       if (!hasJava) {
-        const sim = simulateJavaExecution(target?.content || '');
+        const sim = simulateJavaExecution(plan.mainContent || '');
         return { ...sim, detectedLanguage: 'Java' };
       }
       const compileRes = await runIsolatedProcess({
-        command: `javac "${safeEntry}"`,
+        command: plan.compileCmd,
         cwd: workDir,
-        timeoutMs: 8000,
+        timeoutMs: 10000,
       });
       if (!compileRes.success) {
         return { ...compileRes, detectedLanguage: 'Java', stderr: `Java Compilation Error:\n${compileRes.stderr}` };
       }
-      const entryDir = path.dirname(safeEntry);
-      const className = path.basename(safeEntry, '.java');
-      const cp = entryDir && entryDir !== '.' ? `-cp "${entryDir}"` : '';
       const runRes = await runIsolatedProcess({
-        command: `java ${cp} ${className}`.trim(),
+        command: plan.runCmd,
         cwd: workDir,
         timeoutMs,
       });
@@ -868,6 +865,59 @@ export const executeMultiFileProject = async ({
       fs.rmSync(workDir, { recursive: true, force: true });
     } catch (e) {}
   }
+};
+
+/**
+ * Collect all .java files inside a workspace and build a package-aware compile + run command
+ */
+export const buildJavaProjectRunPlan = (workDir, entryHint = '', files = []) => {
+  const javaFiles = [];
+  const walk = (dir, depth = 0) => {
+    if (depth > 8 || !fs.existsSync(dir)) return;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (['.git', 'node_modules', '.ch_classes', 'venv', '.venv'].includes(ent.name)) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full, depth + 1);
+      else if (ent.name.toLowerCase().endsWith('.java')) {
+        javaFiles.push(path.relative(workDir, full).replace(/\\/g, '/'));
+      }
+    }
+  };
+  walk(workDir);
+
+  const readSafe = (rel) => {
+    try {
+      return fs.readFileSync(path.join(workDir, rel), 'utf8');
+    } catch {
+      const hit = Array.isArray(files)
+        ? files.find((f) => (f.filename || f.path || '').replace(/\\/g, '/') === rel)
+        : null;
+      return hit?.content || '';
+    }
+  };
+
+  const hasMain = (src) => /\bpublic\s+static\s+void\s+main\s*\(/.test(src);
+  const cleanHint = String(entryHint || '').replace(/\\/g, '/');
+  let mainRel = javaFiles.includes(cleanHint) && hasMain(readSafe(cleanHint)) ? cleanHint : null;
+  if (!mainRel) {
+    mainRel = javaFiles.find((rel) => hasMain(readSafe(rel))) || (javaFiles.includes(cleanHint) ? cleanHint : javaFiles[0] || cleanHint);
+  }
+
+  const mainContent = mainRel ? readSafe(mainRel) : '';
+  const pkgMatch = mainContent.match(/^\s*package\s+([a-zA-Z0-9_.]+)\s*;/m);
+  const classMatch = mainContent.match(/\bpublic\s+class\s+([A-Za-z0-9_]+)/);
+  const simpleClass = classMatch ? classMatch[1] : path.basename(mainRel || 'Main.java', '.java');
+  const fqcn = pkgMatch ? `${pkgMatch[1]}.${simpleClass}` : simpleClass;
+
+  const compileTargets = (javaFiles.length > 0 ? javaFiles : [mainRel]).filter(Boolean).map((p) => `"${p}"`).join(' ');
+  const outDir = '.ch_classes';
+  const mkCmd = os.platform() === 'win32'
+    ? `if not exist ${outDir} mkdir ${outDir}`
+    : `mkdir -p ${outDir}`;
+  const compileCmd = `${mkCmd} && javac -d ${outDir} ${compileTargets}`;
+  const runCmd = `java -cp ${outDir} ${fqcn}`;
+
+  return { mainRel, mainContent, fqcn, compileCmd, runCmd };
 };
 
 /**

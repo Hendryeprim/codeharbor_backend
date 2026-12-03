@@ -138,22 +138,27 @@ export const fetchGithubRepoFiles = async (repoUrl, branchHint = 'main') => {
     candidateUrls.push(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}/zipball`);
   }
 
-  let zipBuffer = null;
+  let zip = null;
   let lastErr = null;
   for (const url of candidateUrls) {
     try {
-      zipBuffer = await fetchZipBuffer(url);
-      if (zipBuffer && zipBuffer.length > 0) break;
+      const buf = await fetchZipBuffer(url);
+      if (!buf || buf.length < 4 || buf[0] !== 0x50 || buf[1] !== 0x4b) {
+        throw new Error('Downloaded response is not a valid ZIP archive');
+      }
+      const candidateZip = new AdmZip(buf);
+      candidateZip.getEntries();
+      zip = candidateZip;
+      break;
     } catch (err) {
       lastErr = err;
     }
   }
 
-  if (!zipBuffer) {
-    throw new Error(`Could not fetch GitHub repository (${lastErr?.message || 'network error'}). Make sure the repository is public.`);
+  if (!zip) {
+    throw new Error(`Could not fetch GitHub repository (${lastErr?.message || 'network error'}). Make sure the repository is public and has at least one commit.`);
   }
 
-  const zip = new AdmZip(zipBuffer);
   const entries = zip.getEntries();
 
   const files = [];

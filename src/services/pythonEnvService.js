@@ -475,14 +475,28 @@ export const getInstalledPackages = async (workspaceDir, venvInfo) => {
   return probe;
 };
 
+const findWorkspaceRequirementsPaths = (workspaceDir) => {
+  const candidates = [
+    path.join(workspaceDir, 'requirements.txt'),
+    path.join(workspaceDir, 'backend', 'requirements.txt'),
+    path.join(workspaceDir, 'app', 'requirements.txt'),
+    path.join(workspaceDir, 'api', 'requirements.txt'),
+    path.join(workspaceDir, 'frontend', 'requirements.txt'),
+    path.join(workspaceDir, 'server', 'requirements.txt'),
+  ];
+  return candidates.filter((p) => fs.existsSync(p));
+};
+
 /**
- * Inspect workspace: venv status, requirements.txt, installed packages, conflicts, and summary
+ * Inspect workspace: venv status, requirements.txt (root or nested), installed packages, conflicts, and summary
  */
 export const getWorkspaceDependencyStatus = async (workspaceDir) => {
   const venv = detectVenv(workspaceDir);
-  const reqPath = path.join(workspaceDir, 'requirements.txt');
-  const hasRequirements = fs.existsSync(reqPath);
-  const rawRequirements = hasRequirements ? fs.readFileSync(reqPath, 'utf8') : '';
+  const reqPaths = findWorkspaceRequirementsPaths(workspaceDir);
+  const hasRequirements = reqPaths.length > 0;
+  const rawRequirements = hasRequirements
+    ? reqPaths.map((p) => fs.readFileSync(p, 'utf8')).join('\n')
+    : '';
   const { deps, invalidLines } = hasRequirements
     ? parseRequirementsTxt(rawRequirements)
     : { deps: [], invalidLines: [] };
