@@ -917,16 +917,32 @@ export const attachTerminalStream = (sessionId, userId, res) => {
 
   session.res = res;
 
+  // Keep SSE stream alive through Nginx/reverse proxies during long runs or stdin waits
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(heartbeat);
+      }
+    } else {
+      clearInterval(heartbeat);
+    }
+  }, 15000);
+  heartbeat.unref?.();
+
   while (session.buffer.length > 0) {
     res.write(session.buffer.shift());
   }
 
   if (session.closed) {
+    clearInterval(heartbeat);
     res.end();
     return true;
   }
 
   res.on('close', () => {
+    clearInterval(heartbeat);
     if (!session.closed && !session.detachedServer) {
       cleanupSession(sessionId);
     }
