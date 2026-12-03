@@ -1882,6 +1882,36 @@ export const markNotificationRead = async (req, res, next) => {
   }
 };
 
+export const deleteAdminNotification = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const deleted = await prisma.notification.deleteMany({
+      where: { id, userId: req.user.id },
+    });
+    if (deleted.count === 0) {
+      return res.status(404).json({ success: false, message: 'Notification not found.' });
+    }
+    res.status(200).json({ success: true, message: 'Notification deleted.' });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const deleteSentAdminMessage = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const deleted = await prisma.auditLog.deleteMany({
+      where: { id, userId: req.user.id, action: 'ADMIN_MESSAGE_SENT' },
+    });
+    if (deleted.count === 0) {
+      return res.status(404).json({ success: false, message: 'Sent message not found.' });
+    }
+    res.status(200).json({ success: true, message: 'Sent message deleted.' });
+  } catch (error) {
+    next(error);
+  }
+};
+
 export const sendEmployeeMessage = async (req, res, next) => {
   try {
     const {

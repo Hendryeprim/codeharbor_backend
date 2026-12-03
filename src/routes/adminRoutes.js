@@ -55,6 +55,8 @@ import {
   getExecutionById,
   getAdminNotifications,
   markNotificationRead,
+  deleteAdminNotification,
+  deleteSentAdminMessage,
   sendEmployeeMessage,
   getSentEmployeeMessages,
   getAuditLogs,
@@ -138,6 +140,8 @@ router.get('/notifications', getAdminNotifications);
 router.get('/notifications/sent', getSentEmployeeMessages);
 router.post('/notifications/send', sendEmployeeMessage);
 router.patch('/notifications/:id/read', markNotificationRead);
+router.delete('/notifications/sent/:id', deleteSentAdminMessage);
+router.delete('/notifications/:id', deleteAdminNotification);
 router.get('/audit-logs', getAuditLogs);
 
 // Products (Marketplace existing)
