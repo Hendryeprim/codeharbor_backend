@@ -885,14 +885,17 @@ export const executeMultiFileProject = async ({
  */
 export const buildJavaProjectRunPlan = (workDir, entryHint = '', files = []) => {
   const javaFiles = [];
+  const jarFiles = [];
   const walk = (dir, depth = 0) => {
     if (depth > 8 || !fs.existsSync(dir)) return;
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (['.git', 'node_modules', '.ch_classes', 'venv', '.venv'].includes(ent.name)) continue;
+      if (['.git', 'node_modules', '.ch_classes', 'venv', '.venv', 'target', 'build'].includes(ent.name)) continue;
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) walk(full, depth + 1);
       else if (ent.name.toLowerCase().endsWith('.java')) {
         javaFiles.push(path.relative(workDir, full).replace(/\\/g, '/'));
+      } else if (ent.name.toLowerCase().endsWith('.jar')) {
+        jarFiles.push(path.relative(workDir, full).replace(/\\/g, '/'));
       }
     }
   };
@@ -909,11 +912,19 @@ export const buildJavaProjectRunPlan = (workDir, entryHint = '', files = []) => 
     }
   };
 
-  const hasMain = (src) => /\bpublic\s+static\s+void\s+main\s*\(/.test(src);
   const cleanHint = String(entryHint || '').replace(/\\/g, '/');
-  let mainRel = javaFiles.includes(cleanHint) && hasMain(readSafe(cleanHint)) ? cleanHint : null;
+  const isTestFile = (rel) =>
+    /(^|\/)test(\/|$)/i.test(rel) || /(?:Test|Tests|Spec)\.java$/i.test(rel);
+  const hintIsTest = isTestFile(cleanHint);
+  const nonTestJavaFiles = javaFiles.filter((rel) => !isTestFile(rel));
+  const candidateJavaFiles = !hintIsTest && nonTestJavaFiles.length > 0 ? nonTestJavaFiles : javaFiles;
+
+  const hasMain = (src) => /\bpublic\s+static\s+void\s+main\s*\(/.test(src);
+  let mainRel = candidateJavaFiles.includes(cleanHint) && hasMain(readSafe(cleanHint)) ? cleanHint : null;
   if (!mainRel) {
-    mainRel = javaFiles.find((rel) => hasMain(readSafe(rel))) || (javaFiles.includes(cleanHint) ? cleanHint : javaFiles[0] || cleanHint);
+    mainRel =
+      candidateJavaFiles.find((rel) => hasMain(readSafe(rel))) ||
+      (candidateJavaFiles.includes(cleanHint) ? cleanHint : candidateJavaFiles[0] || cleanHint);
   }
 
   const mainContent = mainRel ? readSafe(mainRel) : '';
@@ -922,15 +933,23 @@ export const buildJavaProjectRunPlan = (workDir, entryHint = '', files = []) => 
   const simpleClass = classMatch ? classMatch[1] : path.basename(mainRel || 'Main.java', '.java');
   const fqcn = pkgMatch ? `${pkgMatch[1]}.${simpleClass}` : simpleClass;
 
-  const compileTargets = (javaFiles.length > 0 ? javaFiles : [mainRel]).filter(Boolean).map((p) => `"${p}"`).join(' ');
+  const cpSep = os.platform() === 'win32' ? ';' : ':';
   const outDir = '.ch_classes';
+  const fullCp = [outDir, ...jarFiles].join(cpSep);
+  const jarCp = jarFiles.length > 0 ? `-cp "${jarFiles.join(cpSep)}"` : '';
+
+  const compileTargets = (candidateJavaFiles.length > 0 ? candidateJavaFiles : [mainRel])
+    .filter(Boolean)
+    .map((p) => `"${p}"`)
+    .join(' ');
   const mkCmd = os.platform() === 'win32'
     ? `if not exist ${outDir} mkdir ${outDir}`
     : `mkdir -p ${outDir}`;
-  const compileCmd = `${mkCmd} && javac -d ${outDir} ${compileTargets}`;
-  const runCmd = `java -cp ${outDir} ${fqcn}`;
+  const compileCmd = `${mkCmd} && javac -d ${outDir} ${jarCp} ${compileTargets}`.replace(/\s+/g, ' ').trim();
+  const runCmd = `java -cp "${fullCp}" ${fqcn}`;
+  const hasPom = fs.existsSync(path.join(workDir, 'pom.xml'));
 
-  return { mainRel, mainContent, fqcn, compileCmd, runCmd };
+  return { mainRel, mainContent, fqcn, compileCmd, runCmd, hasPom };
 };
 
 /**

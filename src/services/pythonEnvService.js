@@ -324,8 +324,29 @@ export const detectVenv = (workspaceDir) => {
   };
 };
 
+const getSharedSitePackagesPaths = () => {
+  const shared = detectSharedVenv();
+  if (!shared.exists || !shared.venvDir) return [];
+  if (os.platform() === 'win32') {
+    const p = path.join(shared.venvDir, 'Lib', 'site-packages');
+    return fs.existsSync(p) ? [p] : [];
+  }
+  const libDir = path.join(shared.venvDir, 'lib');
+  if (!fs.existsSync(libDir)) return [];
+  const dirs = [];
+  try {
+    for (const ent of fs.readdirSync(libDir, { withFileTypes: true })) {
+      if (ent.isDirectory() && ent.name.startsWith('python')) {
+        const sp = path.join(libDir, ent.name, 'site-packages');
+        if (fs.existsSync(sp)) dirs.push(sp);
+      }
+    }
+  } catch {}
+  return dirs;
+};
+
 /**
- * Build isolated environment variables with active venv prepended to PATH
+ * Build isolated environment variables with active venv prepended to PATH and shared runtime fallback in PYTHONPATH
  */
 export const buildSafeEnv = (workspaceDir, venvInfo = null) => {
   const pathSep = os.platform() === 'win32' ? ';' : ':';
@@ -343,6 +364,10 @@ export const buildSafeEnv = (workspaceDir, venvInfo = null) => {
       }
     }
   } catch {}
+  // Inherit shared pre-warmed packages even inside custom workspace venvs
+  for (const sp of getSharedSitePackagesPaths()) {
+    pythonPaths.push(sp);
+  }
   const uniquePythonPaths = [...new Set(pythonPaths)].filter((p) => {
     try {
       return fs.existsSync(p);

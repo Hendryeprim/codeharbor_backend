@@ -12,6 +12,7 @@
     "prisma:push": "prisma db push",
     "prisma:seed": "node prisma/seed.js",
     "admin:create": "node src/scripts/reset-admin.js",
+    "setup:packages": "node src/scripts/install-shared-packages.js",
     "test": "node --test"
   },
   "dependencies": {

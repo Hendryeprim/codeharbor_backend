@@ -750,7 +750,11 @@ export const startInteractiveSession = async ({
           exitCode: javaRes.exitCode ?? 0,
         });
       }
-      command = `${plan.compileCmd} && ${plan.runCmd}`;
+      if (plan.hasPom && (await isCommandAvailable('mvn'))) {
+        command = `mvn -q compile exec:java -Dexec.mainClass="${plan.fqcn}"`;
+      } else {
+        command = `${plan.compileCmd} && ${plan.runCmd}`;
+      }
     } else {
       const entryAbs = path.join(workspaceDir, safeEntry);
       const targetFile = Array.isArray(files)
