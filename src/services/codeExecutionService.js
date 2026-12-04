@@ -86,7 +86,15 @@ const normalizeSqlStmt = (stmt) => {
   s = s.replace(/\bINT(?:EGER)?\s+(?:PRIMARY\s+KEY\s+)?AUTO_INCREMENT\b/gi, 'INTEGER PRIMARY KEY AUTOINCREMENT');
   s = s.replace(/\bSERIAL\s+PRIMARY\s+KEY\b/gi, 'INTEGER PRIMARY KEY AUTOINCREMENT');
   s = s.replace(/\bSERIAL\b/gi, 'INTEGER');
+  s = s.replace(/\bAUTO_INCREMENT\s*=\s*\d+/gi, '');
   s = s.replace(/\bAUTO_INCREMENT\b/gi, 'AUTOINCREMENT');
+  s = s.replace(/\bUNSIGNED\b/gi, '');
+  s = s.replace(/\bON\s+UPDATE\s+CURRENT_TIMESTAMP(?:\(\d*\))?\b/gi, '');
+  s = s.replace(/\bENUM\s*\([^)]+\)/gi, 'TEXT');
+  s = s.replace(/\bCOMMENT\s+'[^']*'/gi, '');
+  s = s.replace(/\bENGINE\s*=\s*\w+/gi, '');
+  s = s.replace(/\b(?:DEFAULT\s+)?(?:CHARSET|CHARACTER\s+SET)\s*=?\s*[\w-]+/gi, '');
+  s = s.replace(/\bCOLLATE\s*=?\s*[\w-]+/gi, '');
   s = s.replace(/\bVARCHAR2\s*\(\s*\d+\s*\)/gi, 'TEXT');
   s = s.replace(/\bNVARCHAR2\s*\(\s*\d+\s*\)/gi, 'TEXT');
   s = s.replace(/\bNUMBER\s*\(\s*\d+(?:\s*,\s*\d+)?\s*\)/gi, 'REAL');
@@ -94,7 +102,7 @@ const normalizeSqlStmt = (stmt) => {
   s = s.replace(/\bNOW\s*\(\s*\)/gi, "datetime('now')");
   s = s.replace(/\bSYSDATE\b/gi, "datetime('now')");
   s = s.replace(/\bNVL\s*\(/gi, 'IFNULL(');
-  return s;
+  return s.replace(/\s{2,}/g, ' ').trim();
 };
 
 const formatSqlRowsTable = (stmt, results) => {

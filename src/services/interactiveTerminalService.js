@@ -23,6 +23,7 @@ import {
   getEffectivePython,
   installMissingPythonModule,
 } from './pythonEnvService.js';
+import { attemptAutoHeal } from './terminalAutoFixService.js';
 import { acquireExecutionSlot } from './executionQueueService.js';
 
 const SESSIONS = new Map();
@@ -1170,6 +1171,7 @@ const attachStandardChildStreams = (
   { command, workspaceDir, relCwd, venv, isEnvMutation, allowPipFallback = true, autoInstallBudget = 3, attemptedModules = new Set() }
 ) => {
   let stderrTail = '';
+  let stdoutTail = '';
 
   const finishSession = (exitCode) => {
     session.releaseSlot?.();
@@ -1204,6 +1206,7 @@ const attachStandardChildStreams = (
 
   child.stdout.on('data', (chunk) => {
     const text = chunk.toString();
+    stdoutTail = (stdoutTail + text).slice(-16000);
     session.outputLen += text.length;
     if (session.outputLen <= MAX_OUTPUT_CHARS) {
       emitEvent(session, 'stdout', { text });
@@ -1259,42 +1262,43 @@ const attachStandardChildStreams = (
     }
 
     if (!session.closed && code !== 0 && !isEnvMutation && autoInstallBudget > 0) {
-      const missingMod = extractMissingPythonModule(stderrTail);
-      if (missingMod && !attemptedModules.has(missingMod.toLowerCase())) {
-        attemptedModules.add(missingMod.toLowerCase());
-        emitEvent(session, 'stdout', {
-          text: `\n[Auto-Setup]: Installing missing Python package '${missingMod}' into shared runtime...\n`,
+      const heal = await attemptAutoHeal({
+        command,
+        stderrText: stderrTail,
+        stdoutText: stdoutTail,
+        workspaceDir,
+        spawnCwd,
+        venv,
+        attemptedFixes: attemptedModules,
+      });
+      if (heal.installLogs?.stdout) emitEvent(session, 'stdout', { text: heal.installLogs.stdout });
+      if (heal.installLogs?.stderr) emitEvent(session, 'stderr', { text: heal.installLogs.stderr });
+      if (heal.fixed && !session.closed) {
+        emitEvent(session, 'stdout', { text: heal.message });
+        const nextVenv = heal.nextVenv || venv;
+        const nextCwd = heal.rerunCwd || spawnCwd;
+        const nextRelCwd = path.relative(workspaceDir, nextCwd) || '';
+        const retryChild = spawn(heal.rerunCmd, [], {
+          cwd: nextCwd,
+          env: buildSafeEnv(workspaceDir, nextVenv),
+          shell: true,
+          windowsHide: true,
         });
-        const inst = await installMissingPythonModule(missingMod, workspaceDir, venv);
-        if (inst.stdout) emitEvent(session, 'stdout', { text: inst.stdout });
-        if (inst.stderr) emitEvent(session, 'stderr', { text: inst.stderr });
-        if (inst.success && !session.closed) {
-          const eff = await getEffectivePython(workspaceDir, venv);
-          const rerunCmd = command.replace(/^"[^"]+"|\S+/, `"${eff.pythonPath}"`);
-          const retryChild = spawn(rerunCmd, [], {
-            cwd: spawnCwd,
-            env: buildSafeEnv(workspaceDir, eff.venv),
-            shell: true,
-            windowsHide: true,
-          });
-          session.child = retryChild;
-          attachStandardChildStreams(retryChild, session, {
-            command: rerunCmd,
-            workspaceDir,
-            relCwd,
-            venv: eff.venv,
-            isEnvMutation: false,
-            allowPipFallback: false,
-            autoInstallBudget: autoInstallBudget - 1,
-            attemptedModules,
-          });
-          return;
-        }
-        if (!inst.success) {
-          emitEvent(session, 'stderr', {
-            text: `\n[Auto-Setup failed]: Could not install '${missingMod}'. ${inst.stderr || ''}\n`,
-          });
-        }
+        session.child = retryChild;
+        attachStandardChildStreams(retryChild, session, {
+          command: heal.rerunCmd,
+          workspaceDir,
+          relCwd: nextRelCwd,
+          venv: nextVenv,
+          isEnvMutation: false,
+          allowPipFallback: false,
+          autoInstallBudget: autoInstallBudget - 1,
+          attemptedModules,
+        });
+        return;
+      }
+      if (heal.diagnostic) {
+        emitEvent(session, 'stderr', { text: heal.diagnostic });
       }
     }
     finishSession(code);
