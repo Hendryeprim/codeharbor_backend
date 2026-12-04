@@ -335,6 +335,27 @@ if ext in ('.xlsx', '.xlsm'):
         used_openpyxl = False
 
 if not used_openpyxl and ext in ('.xlsx', '.xlsm'):
+    if not zipfile.is_zipfile(target):
+        with open(target, 'r', encoding='utf-8-sig', errors='replace', newline='') as f:
+            sample = f.read(4096)
+            f.seek(0)
+            try:
+                dialect = csv.Sniffer().sniff(sample, delimiters=',;\\t|')
+            except Exception:
+                dialect = csv.excel
+            reader = list(csv.reader(f, dialect))
+        headers = reader[0] if reader else []
+        data_rows = reader[1:] if len(reader) > 1 else []
+        print(f'=== Tabular Dataset Report (Text Fallback): {name} ===')
+        print(f'Rows: {len(data_rows)} | Columns: {len(headers)}')
+        print('')
+        print_table(headers, data_rows, 15)
+        print('')
+        stats = record_sheet(name, headers, data_rows, [])
+        print_stats(stats)
+        save_report()
+        sys.exit(0)
+
     def col_to_idx(ref):
         m = re.match(r'^([A-Za-z]+)', ref or '')
         if not m:
@@ -569,7 +590,11 @@ for idx, cell in enumerate(cells, 1):
     cleaned_lines = []
     for line in src.splitlines():
         stripped = line.strip()
-        if stripped.startswith('%') or stripped.startswith('!'):
+        if (
+            stripped.startswith('%')
+            or stripped.startswith('!')
+            or re.match(r'^(?:pip3?|conda)\s+(?:install|uninstall|upgrade)\b', stripped, re.I)
+        ):
             cleaned_lines.append(f'# [notebook directive skipped] {line}')
         else:
             cleaned_lines.append(line)
@@ -932,10 +957,11 @@ pbi_report = {
 has_pbi = scan_powerbi_workspace(cwd, pbi_report)
 
 try:
-    with open(report_path, 'w', encoding='utf-8') as rf:
-        if has_pbi:
+    if has_pbi:
+        with open(report_path, 'w', encoding='utf-8') as rf:
             json.dump(pbi_report, rf)
-        else:
+    elif not had_err or len(charts) > 0:
+        with open(report_path, 'w', encoding='utf-8') as rf:
             json.dump({
                 "kind": "python",
                 "filename": os.path.basename(target),
