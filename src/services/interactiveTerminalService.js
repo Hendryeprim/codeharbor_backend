@@ -188,28 +188,48 @@ const buildJsExecutionCommand = (workspaceDir, safeEntry, entryContent = '') => 
 
   const allDeps = { ...(pkgJson?.dependencies || {}), ...(pkgJson?.devDependencies || {}) };
   const lowerEntry = safeEntry.toLowerCase();
+  const isCypress =
+    lowerEntry.includes('cypress.config') ||
+    /\.cy\.(?:js|ts|mjs|cjs|jsx|tsx)$/i.test(lowerEntry) ||
+    Boolean(allDeps.cypress);
   const isPlaywright =
-    lowerEntry.includes('playwright.config') ||
-    /\.spec\.(?:js|ts|mjs|cjs)$/i.test(lowerEntry) ||
-    Boolean(allDeps['@playwright/test']) ||
-    /@playwright\/test/.test(entryContent);
+    !isCypress &&
+    (lowerEntry.includes('playwright.config') ||
+      /\.spec\.(?:js|ts|mjs|cjs)$/i.test(lowerEntry) ||
+      Boolean(allDeps['@playwright/test']) ||
+      /@playwright\/test/.test(entryContent));
   const isJestOrVitest =
-    /\.test\.(?:js|ts|mjs|cjs)$/i.test(lowerEntry) ||
-    Boolean(allDeps.jest || allDeps.vitest || allDeps.mocha);
+    !isCypress &&
+    !isPlaywright &&
+    (/\.test\.(?:js|ts|mjs|cjs|jsx|tsx)$/i.test(lowerEntry) ||
+      Boolean(allDeps.jest || allDeps.vitest || allDeps.mocha));
 
-  if (isPlaywright || isJestOrVitest) {
+  if (isCypress || isPlaywright || isJestOrVitest) {
     const runDir = pkgDir || entryDir;
     const needInstall = pkgDir && !fs.existsSync(path.join(pkgDir, 'node_modules'));
     const cdPrefix = runDir !== workspaceDir ? `cd "${runDir}" && ` : '';
     const installPrefix = needInstall ? 'npm install --no-audit --no-fund --silent && ' : '';
+    const relToRunDir = path.relative(runDir, entryAbs).replace(/\\/g, '/');
 
+    if (isCypress) {
+      const specArg = /\.cy\.(?:js|ts|mjs|cjs|jsx|tsx)$/i.test(lowerEntry) ? `--spec "${relToRunDir}" ` : '';
+      const hasCypressBin = fs.existsSync(path.join(runDir, 'node_modules', '.bin', 'cypress'));
+      const cypressInstall = !needInstall && !hasCypressBin ? 'npm install --no-save --no-audit --no-fund --silent cypress && ' : '';
+      return `${cdPrefix}${installPrefix}${cypressInstall}npx cypress run ${specArg}`.trim();
+    }
     if (isPlaywright) {
-      const relToRunDir = path.relative(runDir, entryAbs).replace(/\\/g, '/');
       const specArg = /\.spec\.(?:js|ts|mjs|cjs)$/i.test(lowerEntry) ? `"${relToRunDir}" ` : '';
-      return `${cdPrefix}${installPrefix}npx playwright test ${specArg}--reporter=list`.trim();
+      const hasPwTest =
+        fs.existsSync(path.join(runDir, 'node_modules', '@playwright', 'test')) ||
+        fs.existsSync(path.join(workspaceDir, 'node_modules', '@playwright', 'test'));
+      const pwInstall = !needInstall && !hasPwTest ? 'npm install --no-save --no-audit --no-fund --silent @playwright/test && ' : '';
+      return `${cdPrefix}${installPrefix}${pwInstall}npx playwright test ${specArg}--reporter=list`.trim();
     }
     if (allDeps.vitest) {
       return `${cdPrefix}${installPrefix}npx vitest run`;
+    }
+    if (allDeps.mocha) {
+      return `${cdPrefix}${installPrefix}npx mocha "${relToRunDir}"`;
     }
     if (pkgJson?.scripts?.test && !pkgJson.scripts.test.includes('no test specified')) {
       return `${cdPrefix}${installPrefix}npm test`;
@@ -217,6 +237,9 @@ const buildJsExecutionCommand = (workspaceDir, safeEntry, entryContent = '') => 
     return `${cdPrefix}${installPrefix}npx jest`;
   }
 
+  if (/\.(?:ts|tsx)$/i.test(lowerEntry)) {
+    return `npx --yes tsx "${safeEntry}"`;
+  }
   return `node "${safeEntry}"`;
 };
 
@@ -791,7 +814,7 @@ export const startInteractiveSession = async ({
       });
     }
 
-    if (detected === 'javascript') {
+    if (detected === 'javascript' || detected === 'typescript') {
       const targetFile = Array.isArray(files)
         ? files.find((f) => (f.filename || f.path || '').replace(/\\/g, '/') === safeEntry)
         : null;
@@ -814,7 +837,9 @@ export const startInteractiveSession = async ({
         });
       }
       if (plan.hasPom && (await isCommandAvailable('mvn'))) {
-        command = `mvn -q compile exec:java -Dexec.mainClass="${plan.fqcn}"`;
+        command = plan.isTestTarget
+          ? `mvn -q test -Dtest="${plan.simpleClass}"`
+          : `mvn -q compile exec:java -Dexec.mainClass="${plan.fqcn}"`;
       } else {
         command = `${plan.compileCmd} && ${plan.runCmd}`;
       }
@@ -859,7 +884,8 @@ export const startInteractiveSession = async ({
         const effPy = await getEffectivePython(workspaceDir, venv);
         const isPytestFile =
           /(?:^|\/)test_[^/]+\.py$|_test\.py$/i.test(safeEntry) ||
-          /\b(?:import\s+pytest|from\s+pytest\b)/i.test(pySource);
+          /\b(?:import\s+pytest|from\s+pytest\b)/i.test(pySource) ||
+          (/\bunittest\.TestCase\b/.test(pySource) && !/\bunittest\.main\s*\(/.test(pySource));
         command = isPytestFile
           ? `"${effPy.pythonPath}" -m pytest -v "${safeEntry}"`
           : `"${effPy.pythonPath}" -u "${safeEntry}"`;

@@ -455,7 +455,8 @@ export const detectLanguageFromFilename = (filename = '', fallback = 'python') =
     return 'powerbi';
   }
   if (lower.endsWith('.dax') || lower.endsWith('.pq')) return 'dax';
-  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) return 'javascript';
+  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs') || lower.endsWith('.jsx')) return 'javascript';
+  if (lower.endsWith('.ts') || lower.endsWith('.tsx')) return 'typescript';
   if (lower.endsWith('.java')) return 'java';
   if (lower.endsWith('.pls') || lower.endsWith('.plsql')) return 'plsql';
   if (lower.endsWith('.sql')) {
@@ -956,8 +957,9 @@ export const buildJavaProjectRunPlan = (workDir, entryHint = '', files = []) => 
   const compileCmd = `${mkCmd} && javac -d ${outDir} ${jarCp} ${compileTargets}`.replace(/\s+/g, ' ').trim();
   const runCmd = `java -cp "${fullCp}" ${fqcn}`;
   const hasPom = fs.existsSync(path.join(workDir, 'pom.xml'));
+  const isTestTarget = !hasMain(mainContent) && (isTestFile(mainRel) || /@Test\b/.test(mainContent));
 
-  return { mainRel, mainContent, fqcn, compileCmd, runCmd, hasPom };
+  return { mainRel, mainContent, fqcn, simpleClass, isTestTarget, compileCmd, runCmd, hasPom };
 };
 
 /**
