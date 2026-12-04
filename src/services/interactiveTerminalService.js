@@ -82,6 +82,40 @@ const isStreamlitFileContent = (absPath, fallbackContent = '') => {
   }
 };
 
+const detectFastApiTarget = (workspaceDir, absCwd, relPath, fallbackContent = '') => {
+  try {
+    const cleanRel = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    const candidateAbs = fs.existsSync(path.resolve(absCwd, cleanRel))
+      ? path.resolve(absCwd, cleanRel)
+      : path.resolve(workspaceDir, cleanRel);
+    const content = fs.existsSync(candidateAbs)
+      ? fs.readFileSync(candidateAbs, 'utf8')
+      : String(fallbackContent || '');
+
+    if (!/\bFastAPI\s*\(/.test(content) || /\buvicorn\.run\s*\(/.test(content)) {
+      return null;
+    }
+
+    const appMatch = content.match(/\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*FastAPI\s*\(/);
+    const appVar = appMatch ? appMatch[1] : 'app';
+
+    let runCwd = workspaceDir;
+    let moduleRel = cleanRel;
+    if (cleanRel.startsWith('backend/') && /\bfrom\s+app\./.test(content)) {
+      runCwd = path.join(workspaceDir, 'backend');
+      moduleRel = cleanRel.slice('backend/'.length);
+    }
+    const modulePath = moduleRel.replace(/\.py$/i, '').replace(/\//g, '.');
+    return {
+      relPath: cleanRel,
+      runCwd,
+      moduleSpec: `${modulePath}:${appVar}`,
+    };
+  } catch {
+    return null;
+  }
+};
+
 const cleanupSession = (sessionId) => {
   const session = SESSIONS.get(sessionId);
   if (!session) return;
@@ -267,6 +301,7 @@ export const startInteractiveSession = async ({
   let detectedLanguage = 'Python';
   let isEnvMutation = false;
   let streamlitTarget = null;
+  let fastapiTarget = null;
 
   if (trimmedCmd) {
     const lower = trimmedCmd.toLowerCase();
@@ -364,6 +399,8 @@ export const startInteractiveSession = async ({
       if (firstArg.endsWith('.py') && isStreamlitFileContent(candidateAbs, code)) {
         detectedLanguage = 'Python (Gen AI)';
         streamlitTarget = firstArg;
+      } else if (firstArg.endsWith('.py') && (fastapiTarget = detectFastApiTarget(workspaceDir, absCwd, firstArg, code))) {
+        detectedLanguage = 'Python (Gen AI)';
       } else if (
         firstArg.endsWith('.py') &&
         !rest.includes(' -') &&
@@ -605,6 +642,8 @@ export const startInteractiveSession = async ({
       if (isStreamlitFileContent(entryAbs, pySource)) {
         detectedLanguage = 'Python (Gen AI)';
         streamlitTarget = safeEntry;
+      } else if ((fastapiTarget = detectFastApiTarget(workspaceDir, absCwd, safeEntry, pySource))) {
+        detectedLanguage = 'Python (Gen AI)';
       } else if (safeEntry.toLowerCase().endsWith('.py') && isDataAnalystPythonContext(skillSlug, files, pySource)) {
         const pyBin = venv.exists && venv.pythonPath ? venv.pythonPath : await getSystemPythonCommand();
         const pyRes = await executeDataAnalystPython({
@@ -633,21 +672,30 @@ export const startInteractiveSession = async ({
     }
   }
 
-  // Launch Streamlit as a real proxied web server instead of bare python mode
-  if (streamlitTarget) {
+  // Launch Streamlit or FastAPI as a real proxied web server instead of bare python mode
+  if (streamlitTarget || fastapiTarget) {
     stopTaskPreviewServer(userId, taskId);
     const previewKey = buildWorkspacePreviewKey(userId, taskId);
     const previewPort = await getAvailablePort(42000, 48999);
     const pyBin = venv.exists && venv.pythonPath ? `"${venv.pythonPath}"` : (await getSystemPythonCommand()) || 'python3';
     const safeEnv = buildSafeEnv(workspaceDir, venv);
-    const stTargetAbs = fs.existsSync(path.resolve(absCwd, streamlitTarget))
-      ? path.resolve(absCwd, streamlitTarget)
-      : path.resolve(workspaceDir, streamlitTarget);
-    const stCmd = `${pyBin} -m streamlit run "${stTargetAbs}" --server.port ${previewPort} --server.address 127.0.0.1 --server.headless true --server.enableCORS false --server.enableXsrfProtection false --server.baseUrlPath "/api/preview/${previewKey}" --browser.gatherUsageStats false --logger.level error`;
+
+    const isFastApi = Boolean(fastapiTarget && !streamlitTarget);
+    let serverCmd = '';
+    let serverCwd = absCwd;
+    if (isFastApi) {
+      serverCwd = fastapiTarget.runCwd || absCwd;
+      serverCmd = `${pyBin} -m uvicorn ${fastapiTarget.moduleSpec} --host 127.0.0.1 --port ${previewPort} --root-path "/api/preview/${previewKey}"`;
+    } else {
+      const stTargetAbs = fs.existsSync(path.resolve(absCwd, streamlitTarget))
+        ? path.resolve(absCwd, streamlitTarget)
+        : path.resolve(workspaceDir, streamlitTarget);
+      serverCmd = `${pyBin} -m streamlit run "${stTargetAbs}" --server.port ${previewPort} --server.address 127.0.0.1 --server.headless true --server.enableCORS false --server.enableXsrfProtection false --server.baseUrlPath "/api/preview/${previewKey}" --browser.gatherUsageStats false --logger.level error`;
+    }
 
     const sessionId = `term_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
-    const child = spawn(stCmd, [], {
-      cwd: absCwd,
+    const child = spawn(serverCmd, [], {
+      cwd: serverCwd,
       env: safeEnv,
       shell: true,
       windowsHide: true,
@@ -670,7 +718,11 @@ export const startInteractiveSession = async ({
       timer: null,
     };
 
-    emitEvent(session, 'stdout', { text: `Starting Streamlit Gen AI server for ${streamlitTarget}...\n` });
+    emitEvent(session, 'stdout', {
+      text: isFastApi
+        ? `Starting FastAPI Uvicorn server (${fastapiTarget.moduleSpec})...\n`
+        : `Starting Streamlit Gen AI server for ${streamlitTarget}...\n`,
+    });
 
     child.stdout.on('data', (chunk) => {
       const text = chunk.toString();
@@ -706,7 +758,9 @@ export const startInteractiveSession = async ({
       activeExecutionsMap.delete(previewKey);
       if (session.closed) return;
       session.closed = true;
-      emitEvent(session, 'stderr', { text: `\nFailed to launch Streamlit server: ${err.message}\n` });
+      emitEvent(session, 'stderr', {
+        text: `\nFailed to launch ${isFastApi ? 'FastAPI' : 'Streamlit'} server: ${err.message}\n`,
+      });
       emitEvent(session, 'exit', {
         exitCode: 1,
         executionTimeMs: Date.now() - session.startTime,
@@ -719,13 +773,14 @@ export const startInteractiveSession = async ({
 
     SESSIONS.set(sessionId, session);
 
-    // Wait in background for Streamlit HTTP server to accept connections, then emit preview URL & detach cleanly
+    // Wait in background for HTTP server to accept connections, then emit preview URL & detach cleanly
     (async () => {
       const ready = await waitForPort(previewPort, 18000);
       if (session.closed) return;
 
       if (ready) {
-        const previewUrl = getCanonicalWorkspacePreviewUrl(previewKey, requestHost);
+        const basePreviewUrl = getCanonicalWorkspacePreviewUrl(previewKey, requestHost);
+        const previewUrl = isFastApi ? `${basePreviewUrl}docs` : basePreviewUrl;
         const expiryTimer = setTimeout(() => {
           stopTaskPreviewServer(userId, taskId);
         }, MAX_PREVIEW_SERVER_MS);
@@ -735,7 +790,7 @@ export const startInteractiveSession = async ({
           child,
           userId,
           taskId,
-          preservePrefix: true,
+          preservePrefix: !isFastApi,
           startedAt: Date.now(),
           expiryTimer,
         });
@@ -743,7 +798,9 @@ export const startInteractiveSession = async ({
         session.detachedServer = true;
         session.closed = true;
         emitEvent(session, 'stdout', {
-          text: `\n✓ Streamlit server online on port ${previewPort}\n✓ Live Gen AI App Ready: ${previewUrl}\n`,
+          text: isFastApi
+            ? `\n✓ FastAPI Uvicorn server online on port ${previewPort}\n✓ Live API Docs Ready: ${previewUrl}\n`
+            : `\n✓ Streamlit server online on port ${previewPort}\n✓ Live Gen AI App Ready: ${previewUrl}\n`,
         });
         emitEvent(session, 'preview', { previewUrl, previewKey });
         emitEvent(session, 'exit', {
@@ -758,7 +815,9 @@ export const startInteractiveSession = async ({
         setTimeout(() => SESSIONS.delete(sessionId), 5000);
       } else {
         emitEvent(session, 'stderr', {
-          text: `\n[Timeout]: Streamlit server did not become ready within 18s. Ensure 'streamlit' is installed in your active venv.\n`,
+          text: isFastApi
+            ? `\n[Timeout]: FastAPI server did not become ready within 18s. Ensure 'fastapi' and 'uvicorn' are installed in your active venv.\n`
+            : `\n[Timeout]: Streamlit server did not become ready within 18s. Ensure 'streamlit' is installed in your active venv.\n`,
         });
         session.closed = true;
         emitEvent(session, 'exit', {
@@ -837,23 +896,41 @@ export const startInteractiveSession = async ({
     }
   }, MAX_SESSION_MS);
 
-  child.stdout.on('data', (chunk) => {
-    const text = chunk.toString();
-    session.outputLen += text.length;
-    if (session.outputLen <= MAX_OUTPUT_CHARS) {
-      emitEvent(session, 'stdout', { text });
-    }
-  });
+const buildRelaxedPipCommand = (cmd, workspaceDir) => {
+  const tmpFiles = [];
+  if (!/\bpip3?\s+install\b/i.test(cmd)) return null;
 
-  child.stderr.on('data', (chunk) => {
-    const text = chunk.toString();
-    session.outputLen += text.length;
-    if (session.outputLen <= MAX_OUTPUT_CHARS) {
-      emitEvent(session, 'stderr', { text });
+  let relaxed = cmd;
+  // Relax `-r "<file>"` requirements files by stripping strict `==version` pins
+  const reqMatches = [...cmd.matchAll(/-r\s+(?:"([^"]+)"|'([^']+)'|([^\s]+))/gi)];
+  if (reqMatches.length > 0) {
+    for (const m of reqMatches) {
+      const origPath = m[1] || m[2] || m[3];
+      const absReq = path.isAbsolute(origPath) ? origPath : path.resolve(workspaceDir, origPath);
+      if (fs.existsSync(absReq)) {
+        const content = fs.readFileSync(absReq, 'utf8');
+        const cleaned = content.replace(/([A-Za-z0-9._-]+(?:\[[^\]]+\])?)\s*===?\s*[^\s;#]+/g, '$1');
+        if (cleaned !== content) {
+          const tmpReq = path.join(os.tmpdir(), `ch_relaxed_req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.txt`);
+          fs.writeFileSync(tmpReq, cleaned, 'utf8');
+          tmpFiles.push(tmpReq);
+          relaxed = relaxed.replace(m[0], `-r "${tmpReq}"`);
+        }
+      }
     }
-  });
+  }
 
-  child.on('close', (code) => {
+  // Also strip inline `pkg==version` pins
+  const inlineRelaxed = relaxed.replace(/([A-Za-z0-9._-]+(?:\[[^\]]+\])?)\s*===?\s*[A-Za-z0-9.*_+-]+/g, '$1');
+  if (inlineRelaxed === cmd && tmpFiles.length === 0) return null;
+
+  return { relaxedCmd: inlineRelaxed, tmpFiles };
+};
+
+const attachStandardChildStreams = (child, session, { command, workspaceDir, relCwd, venv, isEnvMutation, allowPipFallback = true }) => {
+  let stderrTail = '';
+
+  const finishSession = (exitCode) => {
     session.releaseSlot?.();
     session.releaseSlot = null;
     if (session.closed) return;
@@ -866,7 +943,7 @@ export const startInteractiveSession = async ({
     const requirementsContent = isEnvMutation && fs.existsSync(reqPath) ? fs.readFileSync(reqPath, 'utf8') : undefined;
 
     emitEvent(session, 'exit', {
-      exitCode: code ?? 0,
+      exitCode: exitCode ?? 0,
       executionTimeMs: Date.now() - session.startTime,
       cwd: relCwd,
       venv: { exists: latestVenv.exists, name: latestVenv.name },
@@ -876,26 +953,72 @@ export const startInteractiveSession = async ({
     if (session.res && !session.res.writableEnded) {
       session.res.end();
     }
-    setTimeout(() => SESSIONS.delete(sessionId), 5000);
+    setTimeout(() => SESSIONS.delete(session.id), 5000);
+  };
+
+  child.stdout.on('data', (chunk) => {
+    const text = chunk.toString();
+    session.outputLen += text.length;
+    if (session.outputLen <= MAX_OUTPUT_CHARS) {
+      emitEvent(session, 'stdout', { text });
+    }
+  });
+
+  child.stderr.on('data', (chunk) => {
+    const text = chunk.toString();
+    stderrTail = (stderrTail + text).slice(-16000);
+    session.outputLen += text.length;
+    if (session.outputLen <= MAX_OUTPUT_CHARS) {
+      emitEvent(session, 'stderr', { text });
+    }
+  });
+
+  child.on('close', (code) => {
+    if (
+      allowPipFallback &&
+      !session.closed &&
+      code !== 0 &&
+      isEnvMutation &&
+      /No matching distribution found|Could not find a version that satisfies/i.test(stderrTail)
+    ) {
+      const relaxed = buildRelaxedPipCommand(command, workspaceDir);
+      if (relaxed) {
+        emitEvent(session, 'stdout', {
+          text: '\n[Auto-Fallback]: Pinned package version not available for this Python — installing latest compatible version(s)...\n',
+        });
+        const retryChild = spawn(relaxed.relaxedCmd, [], {
+          cwd: absCwd,
+          env: buildSafeEnv(workspaceDir, venv),
+          shell: true,
+          windowsHide: true,
+        });
+        session.child = retryChild;
+        retryChild.on('close', () => {
+          for (const f of relaxed.tmpFiles) {
+            try { fs.unlinkSync(f); } catch {}
+          }
+        });
+        attachStandardChildStreams(retryChild, session, {
+          command: relaxed.relaxedCmd,
+          workspaceDir,
+          relCwd,
+          venv,
+          isEnvMutation,
+          allowPipFallback: false,
+        });
+        return;
+      }
+    }
+    finishSession(code);
   });
 
   child.on('error', (err) => {
-    session.releaseSlot?.();
-    session.releaseSlot = null;
-    if (session.closed) return;
-    session.closed = true;
     emitEvent(session, 'stderr', { text: `\nProcess error: ${err.message}\n` });
-    emitEvent(session, 'exit', {
-      exitCode: 1,
-      executionTimeMs: Date.now() - session.startTime,
-      cwd: relCwd,
-      venv: { exists: venv.exists, name: venv.name },
-    });
-    if (session.res && !session.res.writableEnded) {
-      session.res.end();
-    }
-    setTimeout(() => SESSIONS.delete(sessionId), 5000);
+    finishSession(1);
   });
+};
+
+  attachStandardChildStreams(child, session, { command, workspaceDir, relCwd, venv, isEnvMutation });
 
   SESSIONS.set(sessionId, session);
   return {
