@@ -161,6 +161,64 @@ const isDataAnalystPythonContext = (skillSlug = '', files = [], pySource = '') =
   return false;
 };
 
+const findNearestPackageJsonDir = (startDir, rootDir) => {
+  let cur = path.resolve(startDir);
+  const root = path.resolve(rootDir);
+  while (cur.startsWith(root)) {
+    if (fs.existsSync(path.join(cur, 'package.json'))) return cur;
+    if (cur === root) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+};
+
+const buildJsExecutionCommand = (workspaceDir, safeEntry, entryContent = '') => {
+  const entryAbs = path.join(workspaceDir, safeEntry);
+  const entryDir = path.dirname(entryAbs);
+  const pkgDir = findNearestPackageJsonDir(entryDir, workspaceDir);
+  let pkgJson = null;
+  if (pkgDir) {
+    try {
+      pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+    } catch {}
+  }
+
+  const allDeps = { ...(pkgJson?.dependencies || {}), ...(pkgJson?.devDependencies || {}) };
+  const lowerEntry = safeEntry.toLowerCase();
+  const isPlaywright =
+    lowerEntry.includes('playwright.config') ||
+    /\.spec\.(?:js|ts|mjs|cjs)$/i.test(lowerEntry) ||
+    Boolean(allDeps['@playwright/test']) ||
+    /@playwright\/test/.test(entryContent);
+  const isJestOrVitest =
+    /\.test\.(?:js|ts|mjs|cjs)$/i.test(lowerEntry) ||
+    Boolean(allDeps.jest || allDeps.vitest || allDeps.mocha);
+
+  if (isPlaywright || isJestOrVitest) {
+    const runDir = pkgDir || entryDir;
+    const needInstall = pkgDir && !fs.existsSync(path.join(pkgDir, 'node_modules'));
+    const cdPrefix = runDir !== workspaceDir ? `cd "${runDir}" && ` : '';
+    const installPrefix = needInstall ? 'npm install --no-audit --no-fund --silent && ' : '';
+
+    if (isPlaywright) {
+      const relToRunDir = path.relative(runDir, entryAbs).replace(/\\/g, '/');
+      const specArg = /\.spec\.(?:js|ts|mjs|cjs)$/i.test(lowerEntry) ? `"${relToRunDir}" ` : '';
+      return `${cdPrefix}${installPrefix}npx playwright test ${specArg}--reporter=list`.trim();
+    }
+    if (allDeps.vitest) {
+      return `${cdPrefix}${installPrefix}npx vitest run`;
+    }
+    if (pkgJson?.scripts?.test && !pkgJson.scripts.test.includes('no test specified')) {
+      return `${cdPrefix}${installPrefix}npm test`;
+    }
+    return `${cdPrefix}${installPrefix}npx jest`;
+  }
+
+  return `node "${safeEntry}"`;
+};
+
 const extractMissingPythonModule = (text = '') => {
   const m = String(text || '').match(/No module named\s+['"]?([A-Za-z0-9_.-]+)['"]?/i);
   return m ? m[1] : null;
@@ -733,7 +791,11 @@ export const startInteractiveSession = async ({
     }
 
     if (detected === 'javascript') {
-      command = `node "${safeEntry}"`;
+      const targetFile = Array.isArray(files)
+        ? files.find((f) => (f.filename || f.path || '').replace(/\\/g, '/') === safeEntry)
+        : null;
+      const jsContent = targetFile?.content ?? code ?? '';
+      command = buildJsExecutionCommand(workspaceDir, safeEntry, jsContent);
     } else if (detected === 'java') {
       const plan = buildJavaProjectRunPlan(workspaceDir, safeEntry, files);
       const hasJava = await isCommandAvailable('javac');
@@ -794,7 +856,12 @@ export const startInteractiveSession = async ({
         });
       } else {
         const effPy = await getEffectivePython(workspaceDir, venv);
-        command = `"${effPy.pythonPath}" -u "${safeEntry}"`;
+        const isPytestFile =
+          /(?:^|\/)test_[^/]+\.py$|_test\.py$/i.test(safeEntry) ||
+          /\b(?:import\s+pytest|from\s+pytest\b)/i.test(pySource);
+        command = isPytestFile
+          ? `"${effPy.pythonPath}" -m pytest -v "${safeEntry}"`
+          : `"${effPy.pythonPath}" -u "${safeEntry}"`;
       }
     }
   }

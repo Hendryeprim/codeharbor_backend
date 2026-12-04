@@ -22,6 +22,8 @@ const SHARED_PACKAGES = [
   'PyYAML',
   'sqlalchemy',
   'pydantic',
+  'pytest',
+  'selenium',
 ];
 
 async function main() {
