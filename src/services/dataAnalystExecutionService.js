@@ -518,7 +518,7 @@ export const executeExcelOrCsv = async ({
 };
 
 const NOTEBOOK_RUNNER_SCRIPT = `
-import base64, io, json, os, sys, traceback
+import base64, io, json, os, re, sys, traceback
 
 nb_path = sys.argv[1]
 report_path = sys.argv[2]

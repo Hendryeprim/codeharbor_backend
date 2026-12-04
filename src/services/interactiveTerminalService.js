@@ -185,11 +185,49 @@ const extractTopImportsFromPython = (source = '') => {
   return [...mods].filter((m) => commonThirdParty.has(m.toLowerCase()));
 };
 
+const collectWorkspacePythonImports = (workspaceDir) => {
+  const skippedDirs = new Set(['.git', '.venv', 'venv', 'env', '__pycache__', 'node_modules']);
+  const pendingDirs = [{ dir: workspaceDir, depth: 0 }];
+  const sources = [];
+
+  while (pendingDirs.length > 0 && sources.length < 250) {
+    const current = pendingDirs.pop();
+    if (current.depth > 8) continue;
+
+    let entries = [];
+    try {
+      entries = fs.readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      const fullPath = path.join(current.dir, entry.name);
+      if (entry.isDirectory() && !skippedDirs.has(entry.name) && !entry.name.startsWith('.')) {
+        pendingDirs.push({ dir: fullPath, depth: current.depth + 1 });
+      } else if (entry.isFile() && entry.name.endsWith('.py')) {
+        try {
+          sources.push(fs.readFileSync(fullPath, 'utf8'));
+        } catch {}
+      }
+      if (sources.length >= 250) break;
+    }
+  }
+
+  return extractTopImportsFromPython(sources.join('\n'));
+};
+
+const isLongRunningPythonServer = (source = '') =>
+  /\b(?:serve_forever|HTTPServer|ThreadingHTTPServer|TCPServer)\b|\b(?:app|server)\.run\s*\(|\b(?:uvicorn\.run|run_server)\s*\(/i.test(
+    String(source || '')
+  );
+
 const runDataAnalystRunnerWithAutoInstall = async (runnerFn, runnerArgs, { workspaceDir, venv, maxAutoInstalls = 4 }) => {
   let eff = await getEffectivePython(workspaceDir, venv);
   let pyRes = await runnerFn({ ...runnerArgs, pythonBin: eff.pythonPath });
 
-  const installedNote = [];
+  const setupStdout = [];
+  const setupStderr = [];
   const attempted = new Set();
   for (let i = 0; i < maxAutoInstalls && pyRes.exitCode !== 0; i++) {
     const missingMod = extractMissingPythonModule(pyRes.stderr);
@@ -197,16 +235,21 @@ const runDataAnalystRunnerWithAutoInstall = async (runnerFn, runnerArgs, { works
     attempted.add(missingMod.toLowerCase());
 
     const inst = await installMissingPythonModule(missingMod, workspaceDir, venv);
-    if (!inst.success) break;
-    installedNote.push(`[Auto-Setup] Installed missing package '${inst.packageName}'`);
+    setupStdout.push(`[Auto-Setup] Installing missing package '${inst.packageName}'...`);
+    if (inst.stdout) setupStdout.push(inst.stdout.trimEnd());
+    if (inst.stderr) setupStderr.push(inst.stderr.trimEnd());
+    if (!inst.success) {
+      setupStderr.push(`[Auto-Setup] Failed to install '${inst.packageName}'.`);
+      break;
+    }
+    setupStdout.push(`[Auto-Setup] Installed missing package '${inst.packageName}'.`);
 
     eff = await getEffectivePython(workspaceDir, venv);
     pyRes = await runnerFn({ ...runnerArgs, pythonBin: eff.pythonPath });
   }
 
-  if (installedNote.length > 0) {
-    pyRes.stdout = `${installedNote.join('\n')}\n${pyRes.stdout || ''}`;
-  }
+  if (setupStdout.length > 0) pyRes.stdout = `${setupStdout.join('\n')}\n${pyRes.stdout || ''}`;
+  if (setupStderr.length > 0) pyRes.stderr = `${setupStderr.join('\n')}\n${pyRes.stderr || ''}`;
   return pyRes;
 };
 
@@ -366,6 +409,7 @@ export const startInteractiveSession = async ({
   let command = '';
   let detectedLanguage = 'Python';
   let isEnvMutation = false;
+  let isLongRunningServer = false;
   let streamlitTarget = null;
   let fastapiTarget = null;
 
@@ -462,6 +506,10 @@ export const startInteractiveSession = async ({
       const rest = trimmedCmd.replace(/^(python|python3|py)\s+/i, '').trim();
       const firstArg = rest.split(/\s+/)[0]?.replace(/^["']|["']$/g, '') || '';
       const candidateAbs = path.resolve(absCwd, firstArg);
+      const candidateSource = fs.existsSync(candidateAbs)
+        ? (() => { try { return fs.readFileSync(candidateAbs, 'utf8'); } catch { return code; } })()
+        : code;
+      isLongRunningServer = isLongRunningPythonServer(candidateSource);
       if (firstArg.endsWith('.py') && isStreamlitFileContent(candidateAbs, code)) {
         detectedLanguage = 'Python (Gen AI)';
         streamlitTarget = firstArg;
@@ -469,13 +517,10 @@ export const startInteractiveSession = async ({
         detectedLanguage = 'Python (Gen AI)';
       } else if (
         firstArg.endsWith('.py') &&
+        !isLongRunningServer &&
         !rest.includes(' -') &&
         fs.existsSync(candidateAbs) &&
-        isDataAnalystPythonContext(
-          skillSlug,
-          files,
-          (() => { try { return fs.readFileSync(candidateAbs, 'utf8'); } catch { return code; } })()
-        )
+        isDataAnalystPythonContext(skillSlug, files, candidateSource)
       ) {
         const pyRes = await runDataAnalystPythonWithAutoInstall({
           filePath: candidateAbs,
@@ -712,12 +757,17 @@ export const startInteractiveSession = async ({
         ? files.find((f) => (f.filename || f.path || '').replace(/\\/g, '/') === safeEntry)
         : null;
       const pySource = targetFile?.content ?? code ?? '';
+      isLongRunningServer = isLongRunningPythonServer(pySource);
       if (isStreamlitFileContent(entryAbs, pySource)) {
         detectedLanguage = 'Python (Gen AI)';
         streamlitTarget = safeEntry;
       } else if ((fastapiTarget = detectFastApiTarget(workspaceDir, absCwd, safeEntry, pySource))) {
         detectedLanguage = 'Python (Gen AI)';
-      } else if (safeEntry.toLowerCase().endsWith('.py') && isDataAnalystPythonContext(skillSlug, files, pySource)) {
+      } else if (
+        safeEntry.toLowerCase().endsWith('.py') &&
+        !isLongRunningServer &&
+        isDataAnalystPythonContext(skillSlug, files, pySource)
+      ) {
         const pyRes = await runDataAnalystPythonWithAutoInstall({
           filePath: fs.existsSync(entryAbs) ? entryAbs : null,
           content: pySource,
@@ -762,8 +812,12 @@ export const startInteractiveSession = async ({
       }
     })();
     const baseServerPkgs = isFastApi ? ['fastapi', 'uvicorn'] : ['streamlit'];
-    const importedPkgs = extractTopImportsFromPython(entrySourceForImports);
+    const importedPkgs = [...new Set([
+      ...extractTopImportsFromPython(entrySourceForImports),
+      ...collectWorkspacePythonImports(workspaceDir),
+    ])];
     const requiredServerPkgs = [...new Set([...baseServerPkgs, ...importedPkgs])];
+    const setupLogs = [];
     for (const pkg of requiredServerPkgs) {
       const importMod = pkg.toLowerCase() === 'scikit-learn' ? 'sklearn' : pkg.toLowerCase() === 'pillow' ? 'PIL' : pkg.toLowerCase() === 'beautifulsoup4' ? 'bs4' : pkg;
       const hasPkg = await new Promise((resolve) => {
@@ -777,7 +831,13 @@ export const startInteractiveSession = async ({
         chk.on('error', () => resolve(false));
       });
       if (!hasPkg) {
-        await installMissingPythonModule(pkg, workspaceDir, venv);
+        setupLogs.push(`[Auto-Setup] Installing missing Python package '${pkg}'...\n`);
+        const installRes = await installMissingPythonModule(pkg, workspaceDir, venv);
+        if (installRes.stdout) setupLogs.push(installRes.stdout);
+        if (installRes.stderr) setupLogs.push(installRes.stderr);
+        if (!installRes.success) {
+          setupLogs.push(`[Auto-Setup] Could not install '${pkg}'.\n`);
+        }
         effPy = await getEffectivePython(workspaceDir, venv);
       }
     }
@@ -821,6 +881,9 @@ export const startInteractiveSession = async ({
       timer: null,
     };
 
+    if (setupLogs.length > 0) {
+      emitEvent(session, 'stdout', { text: setupLogs.join('\n') });
+    }
     emitEvent(session, 'stdout', {
       text: isFastApi
         ? `Starting FastAPI Uvicorn server (${fastapiTarget.moduleSpec})...\n`
@@ -997,7 +1060,7 @@ export const startInteractiveSession = async ({
       if (session.res && !session.res.writableEnded) session.res.end();
       cleanupSession(sessionId);
     }
-  }, MAX_SESSION_MS);
+  }, isLongRunningServer ? MAX_PREVIEW_SERVER_MS : MAX_SESSION_MS);
 
 const buildRelaxedPipCommand = (cmd, workspaceDir) => {
   const tmpFiles = [];
@@ -1132,6 +1195,8 @@ const attachStandardChildStreams = (
           text: `\n[Auto-Setup]: Installing missing Python package '${missingMod}' into shared runtime...\n`,
         });
         const inst = await installMissingPythonModule(missingMod, workspaceDir, venv);
+        if (inst.stdout) emitEvent(session, 'stdout', { text: inst.stdout });
+        if (inst.stderr) emitEvent(session, 'stderr', { text: inst.stderr });
         if (inst.success && !session.closed) {
           const eff = await getEffectivePython(workspaceDir, venv);
           const rerunCmd = command.replace(/^"[^"]+"|\S+/, `"${eff.pythonPath}"`);
@@ -1153,6 +1218,11 @@ const attachStandardChildStreams = (
             attemptedModules,
           });
           return;
+        }
+        if (!inst.success) {
+          emitEvent(session, 'stderr', {
+            text: `\n[Auto-Setup failed]: Could not install '${missingMod}'. ${inst.stderr || ''}\n`,
+          });
         }
       }
     }
