@@ -13,6 +13,26 @@ if (!fs.existsSync(WORKSPACES_ROOT)) {
   fs.mkdirSync(WORKSPACES_ROOT, { recursive: true });
 }
 
+export const SHARED_PY_ENV_DIR = path.resolve(__dirname, '../../storage/shared_py_env');
+const PYPI_MODULE_ALIASES = {
+  sklearn: 'scikit-learn',
+  cv2: 'opencv-python',
+  pil: 'Pillow',
+  bs4: 'beautifulsoup4',
+  yaml: 'PyYAML',
+  dotenv: 'python-dotenv',
+  fitz: 'PyMuPDF',
+  docx: 'python-docx',
+  pptx: 'python-pptx',
+  jose: 'python-jose',
+  jwt: 'PyJWT',
+  mysql: 'mysql-connector-python',
+  psycopg2: 'psycopg2-binary',
+  dateutil: 'python-dateutil',
+};
+let SHARED_ENV_CREATE_INFLIGHT = null;
+const MODULE_INSTALL_INFLIGHT = new Map();
+
 const VENV_CANDIDATES = ['venv', '.venv', 'env'];
 const PRESERVED_DIRS = new Set(['venv', '.venv', 'env', '.git', '__pycache__', 'node_modules']);
 
@@ -170,33 +190,128 @@ export const getSystemPythonCommand = async () => {
 /**
  * Detect existing Python virtual environment in workspace (venv/, .venv/, env/)
  */
-export const detectVenv = (workspaceDir) => {
+const resolveVenvAtDir = (venvDir, name = 'venv') => {
   const isWin = os.platform() === 'win32';
-  for (const name of VENV_CANDIDATES) {
-    const venvDir = path.join(workspaceDir, name);
-    if (!fs.existsSync(venvDir) || !fs.statSync(venvDir).isDirectory()) continue;
+  if (!fs.existsSync(venvDir) || !fs.statSync(venvDir).isDirectory()) return null;
 
-    const binDir = path.join(venvDir, isWin ? 'Scripts' : 'bin');
-    const pythonExe = path.join(binDir, isWin ? 'python.exe' : 'python');
-    const python3Exe = path.join(binDir, isWin ? 'python.exe' : 'python3');
-    const pipExe = path.join(binDir, isWin ? 'pip.exe' : 'pip');
+  const binDir = path.join(venvDir, isWin ? 'Scripts' : 'bin');
+  const pythonExe = path.join(binDir, isWin ? 'python.exe' : 'python');
+  const python3Exe = path.join(binDir, isWin ? 'python.exe' : 'python3');
+  const pipExe = path.join(binDir, isWin ? 'pip.exe' : 'pip');
 
-    const activePython = fs.existsSync(pythonExe)
-      ? pythonExe
-      : fs.existsSync(python3Exe)
-      ? python3Exe
-      : null;
+  const activePython = fs.existsSync(pythonExe)
+    ? pythonExe
+    : fs.existsSync(python3Exe)
+    ? python3Exe
+    : null;
 
-    if (activePython) {
-      return {
-        exists: true,
-        name,
-        venvDir,
-        binDir,
-        pythonPath: activePython,
-        pipPath: fs.existsSync(pipExe) ? pipExe : null,
-      };
+  if (!activePython) return null;
+  return {
+    exists: true,
+    name,
+    venvDir,
+    binDir,
+    pythonPath: activePython,
+    pipPath: fs.existsSync(pipExe) ? pipExe : null,
+  };
+};
+
+export const detectSharedVenv = () =>
+  resolveVenvAtDir(SHARED_PY_ENV_DIR, 'shared_py_env') || {
+    exists: false,
+    name: null,
+    venvDir: null,
+    binDir: null,
+    pythonPath: null,
+    pipPath: null,
+  };
+
+export const ensureSharedVenv = async () => {
+  const existing = detectSharedVenv();
+  if (existing.exists) return existing;
+  if (SHARED_ENV_CREATE_INFLIGHT) return SHARED_ENV_CREATE_INFLIGHT;
+
+  SHARED_ENV_CREATE_INFLIGHT = (async () => {
+    const sysPy = await getSystemPythonCommand();
+    if (!sysPy) {
+      throw new Error('Python interpreter not found on server.');
     }
+    fs.mkdirSync(path.dirname(SHARED_PY_ENV_DIR), { recursive: true });
+    const env = buildSafeEnv(path.dirname(SHARED_PY_ENV_DIR), null);
+    const res = await execInternal(sysPy, ['-m', 'venv', SHARED_PY_ENV_DIR], path.dirname(SHARED_PY_ENV_DIR), env, 90000);
+    if (!res.success) {
+      throw new Error(`Failed to create shared Python runtime: ${res.stderr || res.stdout}`);
+    }
+    const created = detectSharedVenv();
+    if (!created.exists) {
+      throw new Error('Shared Python runtime created, but binary not found.');
+    }
+    return created;
+  })().finally(() => {
+    SHARED_ENV_CREATE_INFLIGHT = null;
+  });
+
+  return SHARED_ENV_CREATE_INFLIGHT;
+};
+
+export const getEffectivePython = async (workspaceDir, venvInfo = null) => {
+  const wsVenv = venvInfo || detectVenv(workspaceDir);
+  if (wsVenv.exists && wsVenv.pythonPath) {
+    return { pythonPath: wsVenv.pythonPath, venv: wsVenv, isShared: false };
+  }
+  const shared = detectSharedVenv();
+  if (shared.exists && shared.pythonPath) {
+    return { pythonPath: shared.pythonPath, venv: shared, isShared: true };
+  }
+  const sysPy = (await getSystemPythonCommand()) || 'python3';
+  return { pythonPath: sysPy, venv: { exists: false, name: null, venvDir: null, binDir: null, pythonPath: null }, isShared: false };
+};
+
+export const mapModuleToPypi = (moduleName = '') => {
+  const root = String(moduleName || '').split('.')[0].trim();
+  const alias = PYPI_MODULE_ALIASES[root.toLowerCase()];
+  return alias || root;
+};
+
+export const installMissingPythonModule = async (moduleName, workspaceDir, venvInfo = null) => {
+  const pypiPkg = mapModuleToPypi(moduleName);
+  if (!pypiPkg || !/^[A-Za-z0-9._-]+$/.test(pypiPkg)) {
+    return { success: false, packageName: pypiPkg, stderr: 'Invalid package name.' };
+  }
+
+  let targetVenv = venvInfo && venvInfo.exists ? venvInfo : detectVenv(workspaceDir);
+  if (!targetVenv.exists) {
+    targetVenv = await ensureSharedVenv();
+  }
+
+  const key = `${targetVenv.venvDir}:${pypiPkg.toLowerCase()}`;
+  if (MODULE_INSTALL_INFLIGHT.has(key)) {
+    return MODULE_INSTALL_INFLIGHT.get(key);
+  }
+
+  const job = (async () => {
+    const env = buildSafeEnv(workspaceDir, targetVenv);
+    const res = await execInternal(
+      targetVenv.pythonPath,
+      ['-m', 'pip', 'install', pypiPkg],
+      workspaceDir,
+      env,
+      120000
+    );
+    invalidatePackageCache(targetVenv.venvDir);
+    return { ...res, packageName: pypiPkg, venv: targetVenv };
+  })().finally(() => {
+    MODULE_INSTALL_INFLIGHT.delete(key);
+  });
+
+  MODULE_INSTALL_INFLIGHT.set(key, job);
+  return job;
+};
+
+export const detectVenv = (workspaceDir) => {
+  for (const name of VENV_CANDIDATES) {
+    const found = resolveVenvAtDir(path.join(workspaceDir, name), name);
+    if (found) return found;
   }
 
   return {
@@ -220,7 +335,15 @@ export const buildSafeEnv = (workspaceDir, venvInfo = null) => {
     workspaceDir,
     path.join(workspaceDir, 'backend'),
     path.join(workspaceDir, 'src'),
-  ].filter((p) => {
+  ];
+  try {
+    for (const ent of fs.readdirSync(workspaceDir, { withFileTypes: true })) {
+      if (ent.isDirectory() && !PRESERVED_DIRS.has(ent.name) && !ent.name.startsWith('.')) {
+        pythonPaths.push(path.join(workspaceDir, ent.name));
+      }
+    }
+  } catch {}
+  const uniquePythonPaths = [...new Set(pythonPaths)].filter((p) => {
     try {
       return fs.existsSync(p);
     } catch {
@@ -230,7 +353,7 @@ export const buildSafeEnv = (workspaceDir, venvInfo = null) => {
 
   const env = {
     PATH: finalPath,
-    PYTHONPATH: pythonPaths.join(pathSep),
+    PYTHONPATH: uniquePythonPaths.join(pathSep),
     SYSTEMROOT: process.env.SYSTEMROOT || '',
     TEMP: process.env.TEMP || os.tmpdir(),
     TMP: process.env.TMP || os.tmpdir(),
@@ -490,13 +613,21 @@ export const getInstalledPackages = async (workspaceDir, venvInfo) => {
 export const findWorkspaceRequirementsPaths = (workspaceDir) => {
   const candidates = [
     path.join(workspaceDir, 'requirements.txt'),
+    path.join(workspaceDir, 'requirements.txt.txt'),
     path.join(workspaceDir, 'backend', 'requirements.txt'),
     path.join(workspaceDir, 'app', 'requirements.txt'),
     path.join(workspaceDir, 'api', 'requirements.txt'),
     path.join(workspaceDir, 'frontend', 'requirements.txt'),
     path.join(workspaceDir, 'server', 'requirements.txt'),
   ];
-  return candidates.filter((p) => fs.existsSync(p));
+  try {
+    for (const ent of fs.readdirSync(workspaceDir, { withFileTypes: true })) {
+      if (ent.isDirectory() && !PRESERVED_DIRS.has(ent.name) && !ent.name.startsWith('.')) {
+        candidates.push(path.join(workspaceDir, ent.name, 'requirements.txt'));
+      }
+    }
+  } catch {}
+  return [...new Set(candidates)].filter((p) => fs.existsSync(p));
 };
 
 /**

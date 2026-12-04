@@ -20,6 +20,8 @@ import {
   isCommandAvailable,
   invalidatePackageCache,
   findWorkspaceRequirementsPaths,
+  getEffectivePython,
+  installMissingPythonModule,
 } from './pythonEnvService.js';
 import { acquireExecutionSlot } from './executionQueueService.js';
 
@@ -159,7 +161,57 @@ const isDataAnalystPythonContext = (skillSlug = '', files = [], pySource = '') =
   return false;
 };
 
-const isDangerousCommand = (cmd) => {
+const extractMissingPythonModule = (text = '') => {
+  const m = String(text || '').match(/No module named\s+['"]?([A-Za-z0-9_.-]+)['"]?/i);
+  return m ? m[1] : null;
+};
+
+const runDataAnalystPythonWithAutoInstall = async ({
+  filePath,
+  content,
+  filename,
+  cwd,
+  workspaceDir,
+  venv,
+  maxAutoInstalls = 4,
+}) => {
+  let eff = await getEffectivePython(workspaceDir, venv);
+  let pyRes = await executeDataAnalystPython({
+    filePath,
+    content,
+    filename,
+    cwd,
+    pythonBin: eff.pythonPath,
+  });
+
+  const installedNote = [];
+  const attempted = new Set();
+  for (let i = 0; i < maxAutoInstalls && pyRes.exitCode !== 0; i++) {
+    const missingMod = extractMissingPythonModule(pyRes.stderr);
+    if (!missingMod || attempted.has(missingMod.toLowerCase())) break;
+    attempted.add(missingMod.toLowerCase());
+
+    const inst = await installMissingPythonModule(missingMod, workspaceDir, venv);
+    if (!inst.success) break;
+    installedNote.push(`[Auto-Setup] Installed missing package '${inst.packageName}'`);
+
+    eff = await getEffectivePython(workspaceDir, venv);
+    pyRes = await executeDataAnalystPython({
+      filePath,
+      content,
+      filename,
+      cwd,
+      pythonBin: eff.pythonPath,
+    });
+  }
+
+  if (installedNote.length > 0) {
+    pyRes.stdout = `${installedNote.join('\n')}\n${pyRes.stdout || ''}`;
+  }
+  return pyRes;
+};
+
+const isBlockedCommand = (cmd) => {
   const lower = cmd.toLowerCase();
   const blockedPatterns = [
     /\b(printenv|export\s+-p)\b/,
@@ -241,7 +293,7 @@ export const startInteractiveSession = async ({
 
   // 1. Handle built-in directory navigation & workspace-safe commands
   if (trimmedCmd) {
-    if (isDangerousCommand(trimmedCmd)) {
+    if (isBlockedCommand(trimmedCmd)) {
       return createImmediateSession({
         userId,
         workspaceDir,
@@ -411,12 +463,12 @@ export const startInteractiveSession = async ({
           (() => { try { return fs.readFileSync(candidateAbs, 'utf8'); } catch { return code; } })()
         )
       ) {
-        const pyBin = venv.exists && venv.pythonPath ? venv.pythonPath : await getSystemPythonCommand();
-        const pyRes = await executeDataAnalystPython({
+        const pyRes = await runDataAnalystPythonWithAutoInstall({
           filePath: candidateAbs,
           filename: firstArg,
           cwd: absCwd,
-          pythonBin: pyBin,
+          workspaceDir,
+          venv,
         });
         return createImmediateSession({
           userId,
@@ -431,8 +483,8 @@ export const startInteractiveSession = async ({
           visualReport: pyRes.visualReport || null,
         });
       } else {
-        const pyBin = venv.exists && venv.pythonPath ? `"${venv.pythonPath}"` : (await getSystemPythonCommand()) || 'python3';
-        command = `${pyBin} -u ${rest}`;
+        const effPy = await getEffectivePython(workspaceDir, venv);
+        command = `"${effPy.pythonPath}" -u ${rest}`;
       }
     } else if (/^(excel|csv|powerbi|pbi|jupyter|notebook|sql)\s+(.+)$/i.test(trimmedCmd)) {
       const m = trimmedCmd.match(/^(excel|csv|powerbi|pbi|jupyter|notebook|sql)\s+(.+)$/i);
@@ -645,13 +697,13 @@ export const startInteractiveSession = async ({
       } else if ((fastapiTarget = detectFastApiTarget(workspaceDir, absCwd, safeEntry, pySource))) {
         detectedLanguage = 'Python (Gen AI)';
       } else if (safeEntry.toLowerCase().endsWith('.py') && isDataAnalystPythonContext(skillSlug, files, pySource)) {
-        const pyBin = venv.exists && venv.pythonPath ? venv.pythonPath : await getSystemPythonCommand();
-        const pyRes = await executeDataAnalystPython({
+        const pyRes = await runDataAnalystPythonWithAutoInstall({
           filePath: fs.existsSync(entryAbs) ? entryAbs : null,
           content: pySource,
           filename: safeEntry,
           cwd: workspaceDir,
-          pythonBin: pyBin,
+          workspaceDir,
+          venv,
         });
         return createImmediateSession({
           userId,
@@ -666,8 +718,8 @@ export const startInteractiveSession = async ({
           visualReport: pyRes.visualReport || null,
         });
       } else {
-        const pyBin = venv.exists && venv.pythonPath ? `"${venv.pythonPath}"` : (await getSystemPythonCommand()) || 'python3';
-        command = `${pyBin} -u "${safeEntry}"`;
+        const effPy = await getEffectivePython(workspaceDir, venv);
+        command = `"${effPy.pythonPath}" -u "${safeEntry}"`;
       }
     }
   }
@@ -677,10 +729,29 @@ export const startInteractiveSession = async ({
     stopTaskPreviewServer(userId, taskId);
     const previewKey = buildWorkspacePreviewKey(userId, taskId);
     const previewPort = await getAvailablePort(42000, 48999);
-    const pyBin = venv.exists && venv.pythonPath ? `"${venv.pythonPath}"` : (await getSystemPythonCommand()) || 'python3';
-    const safeEnv = buildSafeEnv(workspaceDir, venv);
-
     const isFastApi = Boolean(fastapiTarget && !streamlitTarget);
+
+    let effPy = await getEffectivePython(workspaceDir, venv);
+    const requiredServerPkgs = isFastApi ? ['fastapi', 'uvicorn'] : ['streamlit'];
+    for (const pkg of requiredServerPkgs) {
+      const hasPkg = await new Promise((resolve) => {
+        const chk = spawn(effPy.pythonPath, ['-c', `import ${pkg}`], {
+          cwd: workspaceDir,
+          env: buildSafeEnv(workspaceDir, effPy.venv),
+          shell: false,
+          windowsHide: true,
+        });
+        chk.on('close', (c) => resolve(c === 0));
+        chk.on('error', () => resolve(false));
+      });
+      if (!hasPkg) {
+        await installMissingPythonModule(pkg, workspaceDir, venv);
+        effPy = await getEffectivePython(workspaceDir, venv);
+      }
+    }
+
+    const pyBin = `"${effPy.pythonPath}"`;
+    const safeEnv = buildSafeEnv(workspaceDir, effPy.venv);
     let serverCmd = '';
     let serverCwd = absCwd;
     if (isFastApi) {
@@ -927,7 +998,11 @@ const buildRelaxedPipCommand = (cmd, workspaceDir) => {
   return { relaxedCmd: inlineRelaxed, tmpFiles };
 };
 
-const attachStandardChildStreams = (child, session, { command, workspaceDir, relCwd, venv, isEnvMutation, allowPipFallback = true }) => {
+const attachStandardChildStreams = (
+  child,
+  session,
+  { command, workspaceDir, relCwd, venv, isEnvMutation, allowPipFallback = true, autoInstallBudget = 3, attemptedModules = new Set() }
+) => {
   let stderrTail = '';
 
   const finishSession = (exitCode) => {
@@ -978,7 +1053,8 @@ const attachStandardChildStreams = (child, session, { command, workspaceDir, rel
     }
   });
 
-  child.on('close', (code) => {
+  child.on('close', async (code) => {
+    const spawnCwd = relCwd ? path.join(workspaceDir, relCwd) : workspaceDir;
     if (
       allowPipFallback &&
       !session.closed &&
@@ -992,7 +1068,7 @@ const attachStandardChildStreams = (child, session, { command, workspaceDir, rel
           text: '\n[Auto-Fallback]: Pinned package version not available for this Python — installing latest compatible version(s)...\n',
         });
         const retryChild = spawn(relaxed.relaxedCmd, [], {
-          cwd: absCwd,
+          cwd: spawnCwd,
           env: buildSafeEnv(workspaceDir, venv),
           shell: true,
           windowsHide: true,
@@ -1010,8 +1086,42 @@ const attachStandardChildStreams = (child, session, { command, workspaceDir, rel
           venv,
           isEnvMutation,
           allowPipFallback: false,
+          autoInstallBudget: 0,
         });
         return;
+      }
+    }
+
+    if (!session.closed && code !== 0 && !isEnvMutation && autoInstallBudget > 0) {
+      const missingMod = extractMissingPythonModule(stderrTail);
+      if (missingMod && !attemptedModules.has(missingMod.toLowerCase())) {
+        attemptedModules.add(missingMod.toLowerCase());
+        emitEvent(session, 'stdout', {
+          text: `\n[Auto-Setup]: Installing missing Python package '${missingMod}' into shared runtime...\n`,
+        });
+        const inst = await installMissingPythonModule(missingMod, workspaceDir, venv);
+        if (inst.success && !session.closed) {
+          const eff = await getEffectivePython(workspaceDir, venv);
+          const rerunCmd = command.replace(/^"[^"]+"|\S+/, `"${eff.pythonPath}"`);
+          const retryChild = spawn(rerunCmd, [], {
+            cwd: spawnCwd,
+            env: buildSafeEnv(workspaceDir, eff.venv),
+            shell: true,
+            windowsHide: true,
+          });
+          session.child = retryChild;
+          attachStandardChildStreams(retryChild, session, {
+            command: rerunCmd,
+            workspaceDir,
+            relCwd,
+            venv: eff.venv,
+            isEnvMutation: false,
+            allowPipFallback: false,
+            autoInstallBudget: autoInstallBudget - 1,
+            attemptedModules,
+          });
+          return;
+        }
       }
     }
     finishSession(code);
