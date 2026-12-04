@@ -912,15 +912,26 @@ cap_out = _Tee(sys.stdout)
 sys.stdout = cap_out
 had_err = False
 try:
-    runpy.run_path(target, run_name='__main__')
-except SystemExit as se:
-    if se.code not in (None, 0):
-        had_err = True
+    with open(target, 'r', encoding='utf-8', errors='replace') as tf:
+        _src_preview = tf.read()
 except Exception:
-    had_err = True
-    traceback.print_exc()
-finally:
-    sys.stdout = cap_out._real
+    _src_preview = ''
+
+pbi_probe = {"pages": [], "tables": [], "relationships": [], "daxDefinitions": [], "entriesCount": 0, "charts": []}
+if re.search(r'\\b(serve_forever|TCPServer|HTTPServer)\\b', _src_preview) and scan_powerbi_workspace(cwd, pbi_probe):
+    print('=== Power BI Workspace Detected (Skipping blocking local HTTP server) ===')
+    print(f'Pages: {len(pbi_probe["pages"])} | Tables: {len(pbi_probe["tables"])} | DAX Measures: {sum(len(t.get("measures", [])) for t in pbi_probe["tables"])}')
+else:
+    try:
+        runpy.run_path(target, run_name='__main__')
+    except SystemExit as se:
+        if se.code not in (None, 0):
+            had_err = True
+    except Exception:
+        had_err = True
+        traceback.print_exc()
+    finally:
+        sys.stdout = cap_out._real
 
 try:
     import matplotlib.pyplot as plt

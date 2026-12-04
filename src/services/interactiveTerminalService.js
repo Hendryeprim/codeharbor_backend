@@ -166,23 +166,28 @@ const extractMissingPythonModule = (text = '') => {
   return m ? m[1] : null;
 };
 
-const runDataAnalystPythonWithAutoInstall = async ({
-  filePath,
-  content,
-  filename,
-  cwd,
-  workspaceDir,
-  venv,
-  maxAutoInstalls = 4,
-}) => {
+const extractTopImportsFromPython = (source = '') => {
+  const mods = new Set();
+  const lines = String(source || '').split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    let m = trimmed.match(/^import\s+([A-Za-z_][A-Za-z0-9_]*)/);
+    if (m) mods.add(m[1]);
+    m = trimmed.match(/^from\s+([A-Za-z_][A-Za-z0-9_]*)\s+import\b/);
+    if (m) mods.add(m[1]);
+  }
+  const commonThirdParty = new Set([
+    'pandas', 'numpy', 'matplotlib', 'seaborn', 'scipy', 'sklearn', 'openpyxl', 'xlsxwriter',
+    'plotly', 'streamlit', 'fastapi', 'uvicorn', 'pypdf', 'requests', 'bs4', 'cv2', 'pil',
+    'yaml', 'dotenv', 'langchain', 'openai', 'sqlalchemy', 'pydantic',
+  ]);
+  return [...mods].filter((m) => commonThirdParty.has(m.toLowerCase()));
+};
+
+const runDataAnalystRunnerWithAutoInstall = async (runnerFn, runnerArgs, { workspaceDir, venv, maxAutoInstalls = 4 }) => {
   let eff = await getEffectivePython(workspaceDir, venv);
-  let pyRes = await executeDataAnalystPython({
-    filePath,
-    content,
-    filename,
-    cwd,
-    pythonBin: eff.pythonPath,
-  });
+  let pyRes = await runnerFn({ ...runnerArgs, pythonBin: eff.pythonPath });
 
   const installedNote = [];
   const attempted = new Set();
@@ -196,13 +201,7 @@ const runDataAnalystPythonWithAutoInstall = async ({
     installedNote.push(`[Auto-Setup] Installed missing package '${inst.packageName}'`);
 
     eff = await getEffectivePython(workspaceDir, venv);
-    pyRes = await executeDataAnalystPython({
-      filePath,
-      content,
-      filename,
-      cwd,
-      pythonBin: eff.pythonPath,
-    });
+    pyRes = await runnerFn({ ...runnerArgs, pythonBin: eff.pythonPath });
   }
 
   if (installedNote.length > 0) {
@@ -210,6 +209,21 @@ const runDataAnalystPythonWithAutoInstall = async ({
   }
   return pyRes;
 };
+
+const runDataAnalystPythonWithAutoInstall = ({
+  filePath,
+  content,
+  filename,
+  cwd,
+  workspaceDir,
+  venv,
+  maxAutoInstalls = 4,
+}) =>
+  runDataAnalystRunnerWithAutoInstall(
+    executeDataAnalystPython,
+    { filePath, content, filename, cwd },
+    { workspaceDir, venv, maxAutoInstalls }
+  );
 
 const isBlockedCommand = (cmd) => {
   const lower = cmd.toLowerCase();
@@ -532,7 +546,11 @@ export const startInteractiveSession = async ({
         verb === 'excel' || verb === 'csv'
           ? await executeExcelOrCsv({ filePath: targetAbs, filename: targetArg, cwd: absCwd, pythonBin: pyBin })
           : verb === 'jupyter' || verb === 'notebook'
-          ? await executeJupyterNotebook({ filePath: targetAbs, filename: targetArg, cwd: absCwd, pythonBin: pyBin })
+          ? await runDataAnalystRunnerWithAutoInstall(
+              executeJupyterNotebook,
+              { filePath: targetAbs, filename: targetArg, cwd: absCwd },
+              { workspaceDir, venv }
+            )
           : await inspectPowerBiFile({ filePath: targetAbs, filename: targetArg, cwd: absCwd, pythonBin: pyBin });
       const langLabel =
         verb === 'csv' ? 'CSV' : verb === 'excel' ? 'Excel' : verb === 'jupyter' || verb === 'notebook' ? 'Jupyter Notebook' : 'Power BI';
@@ -612,13 +630,16 @@ export const startInteractiveSession = async ({
               pythonBin: pyBin,
             })
           : detected === 'ipynb'
-          ? await executeJupyterNotebook({
-              filePath: fs.existsSync(entryAbs) ? entryAbs : null,
-              content: targetFile?.content ?? code,
-              filename: safeEntry,
-              cwd: workspaceDir,
-              pythonBin: pyBin,
-            })
+          ? await runDataAnalystRunnerWithAutoInstall(
+              executeJupyterNotebook,
+              {
+                filePath: fs.existsSync(entryAbs) ? entryAbs : null,
+                content: targetFile?.content ?? code,
+                filename: safeEntry,
+                cwd: workspaceDir,
+              },
+              { workspaceDir, venv }
+            )
           : await inspectPowerBiFile({
               filePath: fs.existsSync(entryAbs) ? entryAbs : null,
               content: targetFile?.content ?? code,
@@ -732,10 +753,21 @@ export const startInteractiveSession = async ({
     const isFastApi = Boolean(fastapiTarget && !streamlitTarget);
 
     let effPy = await getEffectivePython(workspaceDir, venv);
-    const requiredServerPkgs = isFastApi ? ['fastapi', 'uvicorn'] : ['streamlit'];
+    const entrySourceForImports = (() => {
+      try {
+        const t = isFastApi ? path.resolve(workspaceDir, fastapiTarget.relPath) : path.resolve(workspaceDir, streamlitTarget);
+        return fs.existsSync(t) ? fs.readFileSync(t, 'utf8') : String(code || '');
+      } catch {
+        return String(code || '');
+      }
+    })();
+    const baseServerPkgs = isFastApi ? ['fastapi', 'uvicorn'] : ['streamlit'];
+    const importedPkgs = extractTopImportsFromPython(entrySourceForImports);
+    const requiredServerPkgs = [...new Set([...baseServerPkgs, ...importedPkgs])];
     for (const pkg of requiredServerPkgs) {
+      const importMod = pkg.toLowerCase() === 'scikit-learn' ? 'sklearn' : pkg.toLowerCase() === 'pillow' ? 'PIL' : pkg.toLowerCase() === 'beautifulsoup4' ? 'bs4' : pkg;
       const hasPkg = await new Promise((resolve) => {
-        const chk = spawn(effPy.pythonPath, ['-c', `import ${pkg}`], {
+        const chk = spawn(effPy.pythonPath, ['-c', `import ${importMod}`], {
           cwd: workspaceDir,
           env: buildSafeEnv(workspaceDir, effPy.venv),
           shell: false,
