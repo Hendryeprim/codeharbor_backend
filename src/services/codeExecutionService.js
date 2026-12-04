@@ -144,7 +144,7 @@ const executeSqlViaPython = async (statements, timeoutMs = 8000, { dbPath = ':me
         '    return f"{title}\\n{hline}\\n{sline}\\n" + "\\n".join(rlines) + f"\\n({len(rows)} rows returned)\\n"',
         'try:',
         '    for stmt in stmts:',
-        '        if re.match(r"^\\s*(CREATE\\s+DATABASE|DROP\\s+DATABASE|USE\\s+)", stmt, re.I):',
+        '        if re.match(r"^\\s*(CREATE\\s+DATABASE|DROP\\s+DATABASE|USE\\s+|SET\\s+)", stmt, re.I):',
         '            outputs.append(f"Statement acknowledged: {stmt[:60]}")',
         '            continue',
         '        if re.match(r"^\\s*(SELECT|PRAGMA|EXPLAIN|WITH)\\b", stmt, re.I):',
@@ -240,7 +240,7 @@ const executeSql = async (sqlCode, timeoutMs = 8000, { dbPath = ':memory:', rese
       const outputs = [];
       let hadSelect = false;
       for (const stmt of statements) {
-        if (/^\s*(?:CREATE\s+DATABASE|DROP\s+DATABASE|USE\s+)/i.test(stmt)) {
+        if (/^\s*(?:CREATE\s+DATABASE|DROP\s+DATABASE|USE\s+|SET\s+)/i.test(stmt)) {
           outputs.push(`Statement acknowledged: ${stmt.slice(0, 60)}`);
           continue;
         }

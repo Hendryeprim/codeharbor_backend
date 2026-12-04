@@ -1230,7 +1230,9 @@ export const executePlsql = async (code = '', timeoutMs = 10000, { forcePython =
         }
       } else if (unit.type === 'sql') {
         const stmt = normalizeSqlForSqlite(unit.text);
-        if (/^\s*(SELECT|PRAGMA|EXPLAIN|WITH)\b/i.test(stmt)) {
+        if (/^\s*(?:CREATE\s+DATABASE|DROP\s+DATABASE|USE\s+|SET\s+)/i.test(stmt)) {
+          ctx.outputs.push(`Statement acknowledged: ${unit.text.slice(0, 60)}`);
+        } else if (/^\s*(SELECT|PRAGMA|EXPLAIN|WITH)\b/i.test(stmt)) {
           const results = await db.all(stmt);
           if (results && results.length > 0) {
             const headers = Object.keys(results[0]);
