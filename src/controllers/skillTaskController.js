@@ -1,4 +1,5 @@
 import prisma from '../database/prisma.js';
+import { seedCurriculumDatabase } from '../scripts/seed-curriculum.js';
 import { executeCodeSnippet, executeMultiFileProject, detectLanguageFromFilename } from '../services/codeExecutionService.js';
 import { fetchGithubRepoFiles, buildWorkspaceZipBuffer } from '../services/githubRepoService.js';
 import {
@@ -1052,11 +1053,23 @@ export const submitTask = async (req, res, next) => {
  * ─────────────────────────────────────────────────────────────────────────────
  */
 
+let curriculumSeedInflight = null;
+
 /**
  * Get all curriculum skills with employee and task counts
  */
 export const getAdminSkills = async (req, res, next) => {
   try {
+    const totalTasksInDb = await prisma.skillTask.count();
+    if (totalTasksInDb === 0) {
+      if (!curriculumSeedInflight) {
+        curriculumSeedInflight = seedCurriculumDatabase().finally(() => {
+          curriculumSeedInflight = null;
+        });
+      }
+      await curriculumSeedInflight;
+    }
+
     let skills = await prisma.skill.findMany({
       orderBy: { name: 'asc' },
       include: {
