@@ -19,6 +19,7 @@ import {
   getSystemPythonCommand,
   isCommandAvailable,
   invalidatePackageCache,
+  findWorkspaceRequirementsPaths,
 } from './pythonEnvService.js';
 import { acquireExecutionSlot } from './executionQueueService.js';
 
@@ -314,7 +315,14 @@ export const startInteractiveSession = async ({
       streamlitTarget = stCmdMatch[1].replace(/^["']|["']$/g, '');
     } else if (lower.startsWith('pip ') || lower === 'pip' || lower.startsWith('pip3 ') || lower === 'pip3') {
       detectedLanguage = 'Python';
-      const pipSub = trimmedCmd.replace(/^pip3?\s*/i, '');
+      let pipSub = trimmedCmd.replace(/^pip3?\s*/i, '');
+      // Auto-resolve nested requirements.txt (e.g. backend/requirements.txt) if root requirements.txt is absent
+      if (/\b-r\s+requirements\.txt\b/i.test(pipSub) && !fs.existsSync(path.join(absCwd, 'requirements.txt'))) {
+        const nestedReqs = findWorkspaceRequirementsPaths(workspaceDir);
+        if (nestedReqs.length > 0) {
+          pipSub = pipSub.replace(/\b-r\s+requirements\.txt\b/i, nestedReqs.map((p) => `-r "${p}"`).join(' '));
+        }
+      }
       if (venv.exists && venv.pythonPath) {
         command = `"${venv.pythonPath}" -m pip ${pipSub}`;
       } else {

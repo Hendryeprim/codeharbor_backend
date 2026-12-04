@@ -308,8 +308,21 @@ const runIsolatedProcess = ({ command, args = [], cwd, timeoutMs = 8000, input =
     let isTerminated = false;
 
     // Strict containment: Never leak server secrets or DB credentials to user execution
+    const pathSep = os.platform() === 'win32' ? ';' : ':';
+    const pythonPaths = [
+      cwd,
+      path.join(cwd, 'backend'),
+      path.join(cwd, 'src'),
+    ].filter((p) => {
+      try {
+        return fs.existsSync(p);
+      } catch {
+        return false;
+      }
+    });
     const safeEnv = {
       PATH: process.env.PATH || '',
+      PYTHONPATH: pythonPaths.join(pathSep),
       SYSTEMROOT: process.env.SYSTEMROOT || '',
       TEMP: process.env.TEMP || os.tmpdir(),
       TMP: process.env.TMP || os.tmpdir(),

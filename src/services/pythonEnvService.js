@@ -216,9 +216,21 @@ export const buildSafeEnv = (workspaceDir, venvInfo = null) => {
   const pathSep = os.platform() === 'win32' ? ';' : ':';
   const basePath = process.env.PATH || '';
   const finalPath = venvInfo?.exists && venvInfo.binDir ? `${venvInfo.binDir}${pathSep}${basePath}` : basePath;
+  const pythonPaths = [
+    workspaceDir,
+    path.join(workspaceDir, 'backend'),
+    path.join(workspaceDir, 'src'),
+  ].filter((p) => {
+    try {
+      return fs.existsSync(p);
+    } catch {
+      return false;
+    }
+  });
 
   const env = {
     PATH: finalPath,
+    PYTHONPATH: pythonPaths.join(pathSep),
     SYSTEMROOT: process.env.SYSTEMROOT || '',
     TEMP: process.env.TEMP || os.tmpdir(),
     TMP: process.env.TMP || os.tmpdir(),
@@ -475,7 +487,7 @@ export const getInstalledPackages = async (workspaceDir, venvInfo) => {
   return probe;
 };
 
-const findWorkspaceRequirementsPaths = (workspaceDir) => {
+export const findWorkspaceRequirementsPaths = (workspaceDir) => {
   const candidates = [
     path.join(workspaceDir, 'requirements.txt'),
     path.join(workspaceDir, 'backend', 'requirements.txt'),
