@@ -223,7 +223,19 @@ const buildJsExecutionCommand = (workspaceDir, safeEntry, entryContent = '') => 
         fs.existsSync(path.join(runDir, 'node_modules', '@playwright', 'test')) ||
         fs.existsSync(path.join(workspaceDir, 'node_modules', '@playwright', 'test'));
       const pwInstall = !needInstall && !hasPwTest ? 'npm install --no-save --no-audit --no-fund --silent @playwright/test && ' : '';
-      return `${cdPrefix}${installPrefix}${pwInstall}npx playwright test ${specArg}--reporter=list`.trim();
+      let projectArg = '';
+      try {
+        const cfgFile = ['playwright.config.js', 'playwright.config.ts', 'playwright.config.mjs']
+          .map((f) => path.join(runDir, f))
+          .find((p) => fs.existsSync(p));
+        if (cfgFile) {
+          const cfgText = fs.readFileSync(cfgFile, 'utf8');
+          if (/['"]chromium['"]/.test(cfgText) && /(?:firefox|webkit)/i.test(cfgText)) {
+            projectArg = ' --project=chromium';
+          }
+        }
+      } catch {}
+      return `${cdPrefix}${installPrefix}${pwInstall}npx playwright test ${specArg}--reporter=list${projectArg}`.trim();
     }
     if (allDeps.vitest) {
       return `${cdPrefix}${installPrefix}npx vitest run`;
@@ -299,8 +311,9 @@ const collectWorkspacePythonImports = (workspaceDir) => {
   return extractTopImportsFromPython(sources.join('\n'));
 };
 
-const isLongRunningPythonServer = (source = '') =>
-  /\b(?:serve_forever|HTTPServer|ThreadingHTTPServer|TCPServer)\b|\b(?:app|server)\.run\s*\(|\b(?:uvicorn\.run|run_server)\s*\(/i.test(
+const isLongRunningPythonServer = (source = '', filename = '') =>
+  /(?:^|\/)server\.py$/i.test(String(filename || '')) ||
+  /\b(?:serve_forever|HTTPServer|ThreadingHTTPServer|TCPServer|SimpleHTTPRequestHandler)\b|\b(?:app|server)\.run\s*\(|\b(?:uvicorn\.run|run_server)\s*\(/i.test(
     String(source || '')
   );
 
@@ -494,6 +507,7 @@ export const startInteractiveSession = async ({
   let isLongRunningServer = false;
   let streamlitTarget = null;
   let fastapiTarget = null;
+  let staticPreviewTarget = null;
 
   if (trimmedCmd) {
     const lower = trimmedCmd.toLowerCase();
@@ -818,8 +832,27 @@ export const startInteractiveSession = async ({
       const targetFile = Array.isArray(files)
         ? files.find((f) => (f.filename || f.path || '').replace(/\\/g, '/') === safeEntry)
         : null;
-      const jsContent = targetFile?.content ?? code ?? '';
-      command = buildJsExecutionCommand(workspaceDir, safeEntry, jsContent);
+      const entryAbs = path.join(workspaceDir, safeEntry);
+      const jsContent =
+        targetFile?.content ||
+        (fs.existsSync(entryAbs) ? (() => { try { return fs.readFileSync(entryAbs, 'utf8'); } catch { return ''; } })() : '') ||
+        code ||
+        '';
+      const isBrowserDomApp =
+        /\b(?:document|window|localStorage|sessionStorage)\s*\./.test(jsContent) &&
+        !/@playwright\/test|cypress|jest|vitest|mocha|express|http\.createServer/i.test(jsContent) &&
+        !/\.(?:spec|test|cy)\./i.test(safeEntry);
+      const entryDir = path.dirname(entryAbs);
+      const htmlDir = fs.existsSync(path.join(entryDir, 'index.html'))
+        ? entryDir
+        : fs.existsSync(path.join(workspaceDir, 'index.html'))
+        ? workspaceDir
+        : null;
+      if (isBrowserDomApp && htmlDir) {
+        staticPreviewTarget = { dir: htmlDir, entry: safeEntry };
+      } else {
+        command = buildJsExecutionCommand(workspaceDir, safeEntry, jsContent);
+      }
     } else if (detected === 'java') {
       const plan = buildJavaProjectRunPlan(workspaceDir, safeEntry, files);
       const hasJava = await isCommandAvailable('javac');
@@ -848,8 +881,12 @@ export const startInteractiveSession = async ({
       const targetFile = Array.isArray(files)
         ? files.find((f) => (f.filename || f.path || '').replace(/\\/g, '/') === safeEntry)
         : null;
-      const pySource = targetFile?.content ?? code ?? '';
-      isLongRunningServer = isLongRunningPythonServer(pySource);
+      const pySource =
+        targetFile?.content ||
+        (fs.existsSync(entryAbs) ? (() => { try { return fs.readFileSync(entryAbs, 'utf8'); } catch { return ''; } })() : '') ||
+        code ||
+        '';
+      isLongRunningServer = isLongRunningPythonServer(pySource, safeEntry);
       if (isStreamlitFileContent(entryAbs, pySource)) {
         detectedLanguage = 'Python (Gen AI)';
         streamlitTarget = safeEntry;
@@ -893,65 +930,80 @@ export const startInteractiveSession = async ({
     }
   }
 
-  // Launch Streamlit or FastAPI as a real proxied web server instead of bare python mode
-  if (streamlitTarget || fastapiTarget) {
+  // Launch Streamlit, FastAPI, or Static Browser Web App as a real proxied web server
+  if (streamlitTarget || fastapiTarget || staticPreviewTarget) {
     stopTaskPreviewServer(userId, taskId);
     const previewKey = buildWorkspacePreviewKey(userId, taskId);
     const previewPort = await getAvailablePort(42000, 48999);
     const isFastApi = Boolean(fastapiTarget && !streamlitTarget);
+    const isStaticWeb = Boolean(staticPreviewTarget && !streamlitTarget && !fastapiTarget);
 
-    let effPy = await getEffectivePython(workspaceDir, venv);
-    const entrySourceForImports = (() => {
-      try {
-        const t = isFastApi ? path.resolve(workspaceDir, fastapiTarget.relPath) : path.resolve(workspaceDir, streamlitTarget);
-        return fs.existsSync(t) ? fs.readFileSync(t, 'utf8') : String(code || '');
-      } catch {
-        return String(code || '');
-      }
-    })();
-    const baseServerPkgs = isFastApi ? ['fastapi', 'uvicorn'] : ['streamlit'];
-    const importedPkgs = [...new Set([
-      ...extractTopImportsFromPython(entrySourceForImports),
-      ...collectWorkspacePythonImports(workspaceDir),
-    ])];
-    const requiredServerPkgs = [...new Set([...baseServerPkgs, ...importedPkgs])];
-    const setupLogs = [];
-    for (const pkg of requiredServerPkgs) {
-      const importMod = pkg.toLowerCase() === 'scikit-learn' ? 'sklearn' : pkg.toLowerCase() === 'pillow' ? 'PIL' : pkg.toLowerCase() === 'beautifulsoup4' ? 'bs4' : pkg;
-      const hasPkg = await new Promise((resolve) => {
-        const chk = spawn(effPy.pythonPath, ['-c', `import ${importMod}`], {
-          cwd: workspaceDir,
-          env: buildSafeEnv(workspaceDir, effPy.venv),
-          shell: false,
-          windowsHide: true,
-        });
-        chk.on('close', (c) => resolve(c === 0));
-        chk.on('error', () => resolve(false));
-      });
-      if (!hasPkg) {
-        setupLogs.push(`[Auto-Setup] Installing missing Python package '${pkg}'...\n`);
-        const installRes = await installMissingPythonModule(pkg, workspaceDir, venv);
-        if (installRes.stdout) setupLogs.push(installRes.stdout);
-        if (installRes.stderr) setupLogs.push(installRes.stderr);
-        if (!installRes.success) {
-          setupLogs.push(`[Auto-Setup] Could not install '${pkg}'.\n`);
-        }
-        effPy = await getEffectivePython(workspaceDir, venv);
-      }
-    }
-
-    const pyBin = `"${effPy.pythonPath}"`;
-    const safeEnv = buildSafeEnv(workspaceDir, effPy.venv);
     let serverCmd = '';
     let serverCwd = absCwd;
-    if (isFastApi) {
-      serverCwd = fastapiTarget.runCwd || absCwd;
-      serverCmd = `${pyBin} -m uvicorn ${fastapiTarget.moduleSpec} --host 127.0.0.1 --port ${previewPort} --root-path "/api/preview/${previewKey}"`;
+    let safeEnv = buildSafeEnv(workspaceDir, venv);
+    const setupLogs = [];
+
+    if (isStaticWeb) {
+      serverCwd = staticPreviewTarget.dir;
+      const staticServerScript = [
+        "const http=require('http'),fs=require('fs'),path=require('path');",
+        'const root=process.cwd();',
+        "const mime={'.html':'text/html','.js':'application/javascript','.css':'text/css','.json':'application/json','.csv':'text/csv','.md':'text/markdown','.svg':'image/svg+xml','.png':'image/png'};",
+        "http.createServer((req,res)=>{const u=decodeURIComponent((req.url||'/').split('?')[0]);let fp=path.join(root,u==='/'?'index.html':u);if(!fp.startsWith(root)){res.writeHead(403);return res.end();}if(fs.existsSync(fp)&&fs.statSync(fp).isDirectory())fp=path.join(fp,'index.html');if(!fs.existsSync(fp)){res.writeHead(404);return res.end('Not found');}const ext=path.extname(fp).toLowerCase();res.writeHead(200,{'Content-Type':mime[ext]||'application/octet-stream'});fs.createReadStream(fp).pipe(res);}).listen(Number(process.env.CH_PORT),'127.0.0.1');",
+      ].join('');
+      safeEnv = { ...safeEnv, CH_PORT: String(previewPort) };
+      serverCmd = `node -e "${staticServerScript}"`;
     } else {
-      const stTargetAbs = fs.existsSync(path.resolve(absCwd, streamlitTarget))
-        ? path.resolve(absCwd, streamlitTarget)
-        : path.resolve(workspaceDir, streamlitTarget);
-      serverCmd = `${pyBin} -m streamlit run "${stTargetAbs}" --server.port ${previewPort} --server.address 127.0.0.1 --server.headless true --server.enableCORS false --server.enableXsrfProtection false --server.baseUrlPath "/api/preview/${previewKey}" --browser.gatherUsageStats false --logger.level error`;
+      let effPy = await getEffectivePython(workspaceDir, venv);
+      const entrySourceForImports = (() => {
+        try {
+          const t = isFastApi ? path.resolve(workspaceDir, fastapiTarget.relPath) : path.resolve(workspaceDir, streamlitTarget);
+          return fs.existsSync(t) ? fs.readFileSync(t, 'utf8') : String(code || '');
+        } catch {
+          return String(code || '');
+        }
+      })();
+      const baseServerPkgs = isFastApi ? ['fastapi', 'uvicorn'] : ['streamlit'];
+      const importedPkgs = [...new Set([
+        ...extractTopImportsFromPython(entrySourceForImports),
+        ...collectWorkspacePythonImports(workspaceDir),
+      ])];
+      const requiredServerPkgs = [...new Set([...baseServerPkgs, ...importedPkgs])];
+      for (const pkg of requiredServerPkgs) {
+        const importMod = pkg.toLowerCase() === 'scikit-learn' ? 'sklearn' : pkg.toLowerCase() === 'pillow' ? 'PIL' : pkg.toLowerCase() === 'beautifulsoup4' ? 'bs4' : pkg;
+        const hasPkg = await new Promise((resolve) => {
+          const chk = spawn(effPy.pythonPath, ['-c', `import ${importMod}`], {
+            cwd: workspaceDir,
+            env: buildSafeEnv(workspaceDir, effPy.venv),
+            shell: false,
+            windowsHide: true,
+          });
+          chk.on('close', (c) => resolve(c === 0));
+          chk.on('error', () => resolve(false));
+        });
+        if (!hasPkg) {
+          setupLogs.push(`[Auto-Setup] Installing missing Python package '${pkg}'...\n`);
+          const installRes = await installMissingPythonModule(pkg, workspaceDir, venv);
+          if (installRes.stdout) setupLogs.push(installRes.stdout);
+          if (installRes.stderr) setupLogs.push(installRes.stderr);
+          if (!installRes.success) {
+            setupLogs.push(`[Auto-Setup] Could not install '${pkg}'.\n`);
+          }
+          effPy = await getEffectivePython(workspaceDir, venv);
+        }
+      }
+
+      const pyBin = `"${effPy.pythonPath}"`;
+      safeEnv = buildSafeEnv(workspaceDir, effPy.venv);
+      if (isFastApi) {
+        serverCwd = fastapiTarget.runCwd || absCwd;
+        serverCmd = `${pyBin} -m uvicorn ${fastapiTarget.moduleSpec} --host 127.0.0.1 --port ${previewPort} --root-path "/api/preview/${previewKey}"`;
+      } else {
+        const stTargetAbs = fs.existsSync(path.resolve(absCwd, streamlitTarget))
+          ? path.resolve(absCwd, streamlitTarget)
+          : path.resolve(workspaceDir, streamlitTarget);
+        serverCmd = `${pyBin} -m streamlit run "${stTargetAbs}" --server.port ${previewPort} --server.address 127.0.0.1 --server.headless true --server.enableCORS false --server.enableXsrfProtection false --server.baseUrlPath "/api/preview/${previewKey}" --browser.gatherUsageStats false --logger.level error`;
+      }
     }
 
     const sessionId = `term_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
@@ -973,7 +1025,7 @@ export const startInteractiveSession = async ({
       closed: false,
       detachedServer: false,
       outputLen: 0,
-      detectedLanguage: 'Python (Gen AI)',
+      detectedLanguage: isStaticWeb ? 'JavaScript' : 'Python (Gen AI)',
       isEnvMutation: false,
       startTime: Date.now(),
       timer: null,
@@ -983,7 +1035,9 @@ export const startInteractiveSession = async ({
       emitEvent(session, 'stdout', { text: setupLogs.join('\n') });
     }
     emitEvent(session, 'stdout', {
-      text: isFastApi
+      text: isStaticWeb
+        ? `Starting live Web App preview server for ${staticPreviewTarget.entry}...\n`
+        : isFastApi
         ? `Starting FastAPI Uvicorn server (${fastapiTarget.moduleSpec})...\n`
         : `Starting Streamlit Gen AI server for ${streamlitTarget}...\n`,
     });
@@ -1054,7 +1108,7 @@ export const startInteractiveSession = async ({
           child,
           userId,
           taskId,
-          preservePrefix: !isFastApi,
+          preservePrefix: !isFastApi && !isStaticWeb,
           startedAt: Date.now(),
           expiryTimer,
         });
@@ -1062,7 +1116,9 @@ export const startInteractiveSession = async ({
         session.detachedServer = true;
         session.closed = true;
         emitEvent(session, 'stdout', {
-          text: isFastApi
+          text: isStaticWeb
+            ? `\n✓ Web App server online on port ${previewPort}\n✓ Live App Preview Ready: ${previewUrl}\n`
+            : isFastApi
             ? `\n✓ FastAPI Uvicorn server online on port ${previewPort}\n✓ Live API Docs Ready: ${previewUrl}\n`
             : `\n✓ Streamlit server online on port ${previewPort}\n✓ Live Gen AI App Ready: ${previewUrl}\n`,
         });
@@ -1287,7 +1343,7 @@ const attachStandardChildStreams = (
       }
     }
 
-    if (!session.closed && code !== 0 && !isEnvMutation && autoInstallBudget > 0) {
+    if (!session.closed && code !== 0 && (!isEnvMutation || /Could not open requirements file/i.test(stderrTail)) && autoInstallBudget > 0) {
       const heal = await attemptAutoHeal({
         command,
         stderrText: stderrTail,

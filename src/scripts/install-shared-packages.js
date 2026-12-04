@@ -23,6 +23,7 @@ const SHARED_PACKAGES = [
   'sqlalchemy',
   'pydantic',
   'pytest',
+  'pytest-playwright',
   'selenium',
 ];
 

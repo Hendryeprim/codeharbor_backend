@@ -175,8 +175,55 @@ export async function attemptAutoHeal({
     }
   }
 
-  // 2. Python: FileNotFoundError -> locate nested file/data directory and rerun from there
-  const missingFile = extractMissingFilePath(combined);
+  // 1b. Python Pytest: Missing Playwright fixture ('page', 'browser', 'context', 'playwright')
+  const missingFixture = combined.match(/fixture\s+['"](page|browser|context|browser_name|playwright)['"]\s+not found/i);
+  if (missingFixture && !attemptedFixes.has('pymod:pytest-playwright')) {
+    attemptedFixes.add('pymod:pytest-playwright');
+    const inst = await installMissingPythonModule('pytest-playwright', workspaceDir, venv);
+    if (inst.success) {
+      const eff = await getEffectivePython(workspaceDir, venv);
+      await runRepairCommand(`"${eff.pythonPath}" -m playwright install chromium`, spawnCwd, buildSafeEnv(workspaceDir, eff.venv), 120000);
+      const rerunCmd = command.replace(/^"[^"]+"|\S+/, `"${eff.pythonPath}"`);
+      return {
+        fixed: true,
+        key: 'pymod:pytest-playwright',
+        message: `\n[Auto-Fix]: Installed 'pytest-playwright' for '${missingFixture[1]}' fixture and re-running...\n`,
+        rerunCmd,
+        rerunCwd: spawnCwd,
+        nextVenv: eff.venv,
+        installLogs: { stdout: inst.stdout, stderr: inst.stderr },
+      };
+    }
+  }
+
+  // 1c. Python Playwright: Missing browser binary
+  if (
+    /Executable doesn't exist at/i.test(combined) &&
+    /\b(?:python|pytest)\b/i.test(command) &&
+    !attemptedFixes.has('py-pw-browsers')
+  ) {
+    attemptedFixes.add('py-pw-browsers');
+    const eff = await getEffectivePython(workspaceDir, venv);
+    const res = await runRepairCommand(
+      `"${eff.pythonPath}" -m playwright install chromium`,
+      spawnCwd,
+      buildSafeEnv(workspaceDir, eff.venv),
+      120000
+    );
+    if (res.success) {
+      return {
+        fixed: true,
+        key: 'py-pw-browsers',
+        message: '\n[Auto-Fix]: Installed Python Playwright Chromium browser and re-running...\n',
+        rerunCmd: command,
+        rerunCwd: spawnCwd,
+      };
+    }
+  }
+
+  // 2. Python / pip: FileNotFoundError or missing requirements.txt -> locate nested directory and rerun from there
+  const missingReqMatch = combined.match(/Could not open requirements file:\s+\[Errno \d+\]\s+No such file or directory:\s+['"]([^'"]+)['"]/i);
+  const missingFile = (missingReqMatch && missingReqMatch[1].trim()) || extractMissingFilePath(combined);
   if (missingFile && !path.isAbsolute(missingFile)) {
     const key = `pyfile:${missingFile}`;
     if (!attemptedFixes.has(key)) {
@@ -258,23 +305,35 @@ export async function attemptAutoHeal({
     }
   }
 
-  // 5. Playwright: Missing browser binary
+  // 5. Playwright (JS): Missing firefox/webkit/chromium browser binary
   if (
     /Executable doesn't exist at|Please run the following command to download new browsers/i.test(combined) &&
-    !attemptedFixes.has('pw-browsers')
+    /\bplaywright\s+test\b/i.test(command)
   ) {
-    const key = 'pw-browsers';
-    attemptedFixes.add(key);
-    const env = buildSafeEnv(workspaceDir, venv);
-    const res = await runRepairCommand('npx playwright install chromium', spawnCwd, env, 120000);
-    if (res.success) {
+    if (/firefox|webkit/i.test(combined) && !command.includes('--project=chromium') && !attemptedFixes.has('pw-project-chromium')) {
+      attemptedFixes.add('pw-project-chromium');
       return {
         fixed: true,
-        key,
-        message: '\n[Auto-Fix]: Installed Playwright Chromium browser and re-running...\n',
-        rerunCmd: command,
+        key: 'pw-project-chromium',
+        message: '\n[Auto-Fix]: Switching Playwright target to installed Chromium (--project=chromium) and re-running...\n',
+        rerunCmd: `${command} --project=chromium`,
         rerunCwd: spawnCwd,
       };
+    }
+    if (!attemptedFixes.has('pw-browsers')) {
+      const key = 'pw-browsers';
+      attemptedFixes.add(key);
+      const env = buildSafeEnv(workspaceDir, venv);
+      const res = await runRepairCommand('npx playwright install chromium', spawnCwd, env, 120000);
+      if (res.success) {
+        return {
+          fixed: true,
+          key,
+          message: '\n[Auto-Fix]: Installed Playwright Chromium browser and re-running...\n',
+          rerunCmd: command,
+          rerunCwd: spawnCwd,
+        };
+      }
     }
   }
 
