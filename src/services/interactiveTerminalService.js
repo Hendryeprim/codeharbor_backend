@@ -938,6 +938,11 @@ const attachStandardChildStreams = (child, session, { command, workspaceDir, rel
     const latestVenv = detectVenv(workspaceDir);
     if (isEnvMutation) {
       invalidatePackageCache(latestVenv.exists ? latestVenv.venvDir : null);
+      if (!allowPipFallback && (exitCode ?? 0) === 0) {
+        emitEvent(session, 'stdout', {
+          text: '\n✓ Auto-Fallback succeeded: installed latest compatible package version(s). Click Run to start your project.\n',
+        });
+      }
     }
     const reqPath = path.join(workspaceDir, 'requirements.txt');
     const requirementsContent = isEnvMutation && fs.existsSync(reqPath) ? fs.readFileSync(reqPath, 'utf8') : undefined;
