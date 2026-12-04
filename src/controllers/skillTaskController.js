@@ -1182,11 +1182,15 @@ export const createAdminSkill = async (req, res, next) => {
 export const getAdminTasks = async (req, res, next) => {
   try {
     const { skillId, level, status } = req.query;
+    const isValidParam = (v) =>
+      typeof v === 'string' && v.trim() !== '' && v !== 'undefined' && v !== 'null' && v !== 'ALL';
 
     const where = {};
-    if (skillId) where.skillId = skillId;
-    if (level) where.level = level;
-    if (status) where.status = status;
+    if (isValidParam(skillId)) where.skillId = skillId.trim();
+    if (isValidParam(level) && ['BASIC', 'INTERMEDIATE', 'ADVANCED'].includes(level.trim().toUpperCase())) {
+      where.level = level.trim().toUpperCase();
+    }
+    if (isValidParam(status)) where.status = status.trim();
 
     const tasks = await prisma.skillTask.findMany({
       where,
