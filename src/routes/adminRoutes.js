@@ -37,6 +37,7 @@ import {
   getEmployeeSkills,
   getAllManagedProjects,
   createManagedProject,
+  inspectProjectAssignment,
   getManagedProjectById,
   updateManagedProject,
   deleteManagedProject,
@@ -112,6 +113,7 @@ router.delete('/employees/:id', deleteEmployee);
 // Managed Projects Management
 router.get('/managed-projects', getAllManagedProjects);
 router.post('/managed-projects', createManagedProject);
+router.get('/managed-projects/assignments/:assignmentId', inspectProjectAssignment);
 router.get('/managed-projects/:id', getManagedProjectById);
 router.patch('/managed-projects/:id', updateManagedProject);
 router.delete('/managed-projects/:id', deleteManagedProject);

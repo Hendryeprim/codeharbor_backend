@@ -428,6 +428,8 @@ export const getEmployeeById = async (req, res, next) => {
             project: {
               include: {
                 submissions: {
+                  where: { employeeProfileId: id },
+                  orderBy: { submittedAt: 'desc' },
                   include: {
                     versions: {
                       orderBy: { versionNumber: 'desc' },
@@ -478,17 +480,25 @@ export const getEmployeeById = async (req, res, next) => {
           revisionRequired: revisionCount,
           averageScore: avgScore,
         },
-        assignments: profile.assignments.map((a) => ({
-          assignmentId: a.id,
-          projectId: a.projectId,
-          projectTitle: a.project.title,
-          projectType: a.project.projectType,
-          status: a.status,
-          score: a.score,
-          assignedAt: a.assignedAt,
-          dueDate: a.project.dueDate,
-          progress: a.project.progress,
-        })),
+        assignments: profile.assignments.map((a) => {
+          const empSubmission =
+            (a.project.submissions || []).find((s) => s.employeeProfileId === profile.id) || null;
+          const latestVer = empSubmission?.versions?.[0] || null;
+          return {
+            assignmentId: a.id,
+            projectId: a.projectId,
+            submissionId: empSubmission?.id || null,
+            latestVersionId: latestVer?.id || null,
+            submittedAt: empSubmission?.submittedAt || null,
+            projectTitle: a.project.title,
+            projectType: a.project.projectType,
+            status: a.status,
+            score: a.score,
+            assignedAt: a.assignedAt,
+            dueDate: a.project.dueDate,
+            progress: a.project.progress,
+          };
+        }),
         skills: profile.skills,
       },
     });
@@ -943,7 +953,7 @@ export const getEmployeeSkills = async (req, res, next) => {
 // ==========================================
 export const getAllManagedProjects = async (req, res, next) => {
   try {
-    const { status, skill, employeeId, search } = req.query;
+    const { status, skill, employeeId, search, assignmentState } = req.query;
 
     const where = {};
     if (status) {
@@ -958,6 +968,11 @@ export const getAllManagedProjects = async (req, res, next) => {
         { description: { contains: search, mode: 'insensitive' } },
         { framework: { contains: search, mode: 'insensitive' } },
       ];
+    }
+    if (assignmentState === 'unassigned') {
+      where.assignments = { none: {} };
+    } else if (assignmentState === 'assigned') {
+      where.assignments = { some: {} };
     }
     if (employeeId) {
       where.assignments = {
@@ -974,6 +989,7 @@ export const getAllManagedProjects = async (req, res, next) => {
       orderBy: { createdAt: 'desc' },
       include: {
         assignments: {
+          orderBy: { assignedAt: 'desc' },
           include: {
             employeeProfile: {
               include: {
@@ -983,6 +999,7 @@ export const getAllManagedProjects = async (req, res, next) => {
           },
         },
         submissions: {
+          orderBy: { submittedAt: 'desc' },
           include: {
             versions: {
               orderBy: { versionNumber: 'desc' },
@@ -997,11 +1014,16 @@ export const getAllManagedProjects = async (req, res, next) => {
     const mapped = projects.map((p) => {
       const assignment = p.assignments[0] || null;
       const emp = assignment?.employeeProfile || null;
-      const latestSub = p.submissions[0] || null;
-      const latestVer = latestSub?.versions[0] || null;
+      const empSub = emp
+        ? p.submissions.find((s) => s.employeeProfileId === emp.id) || null
+        : null;
+      const latestVer = empSub?.versions?.[0] || null;
 
       return {
         id: p.id,
+        assignmentId: assignment?.id || null,
+        submissionId: empSub?.id || null,
+        isAssigned: Boolean(emp),
         title: p.title,
         description: p.description,
         projectType: p.projectType,
@@ -1124,15 +1146,23 @@ export const createManagedProject = async (req, res, next) => {
       },
     });
 
-    // 3. Create Project Assignment & ensure primarySkill track is synced
-    await prisma.projectAssignment.create({
-      data: {
+    // 3. Create Project Assignment & ensure primarySkill track is synced (prevent duplicate assignment)
+    const existingAssignment = await prisma.projectAssignment.findFirst({
+      where: {
         projectId: project.id,
         employeeProfileId: employeeProfile.id,
-        status: 'ASSIGNED',
-        assignedAt: new Date(),
       },
     });
+    if (!existingAssignment) {
+      await prisma.projectAssignment.create({
+        data: {
+          projectId: project.id,
+          employeeProfileId: employeeProfile.id,
+          status: 'ASSIGNED',
+          assignedAt: new Date(),
+        },
+      });
+    }
     await syncEmployeePrimarySkillTrack(employeeProfile.id, primarySkill).catch(() => {});
 
     // 4. Create Project Requirements
@@ -1194,6 +1224,84 @@ export const createManagedProject = async (req, res, next) => {
       success: true,
       message: `Project "${project.title}" created and successfully assigned to ${employeeProfile.user.name} (${employeeProfile.employeeId}).`,
       project,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const inspectProjectAssignment = async (req, res, next) => {
+  try {
+    const { assignmentId } = req.params;
+
+    const assignment = await prisma.projectAssignment.findUnique({
+      where: { id: assignmentId },
+      include: {
+        project: {
+          include: {
+            requirements: {
+              orderBy: { id: 'asc' },
+            },
+          },
+        },
+        employeeProfile: {
+          include: {
+            user: {
+              select: { id: true, name: true, email: true, avatar: true },
+            },
+          },
+        },
+      },
+    });
+
+    if (!assignment) {
+      return res.status(404).json({ success: false, message: 'Project assignment not found.' });
+    }
+
+    // Strictly fetch only the submission belonging to this exact (projectId, employeeProfileId) pair
+    const submission = await prisma.projectSubmission.findFirst({
+      where: {
+        projectId: assignment.projectId,
+        employeeProfileId: assignment.employeeProfileId,
+      },
+      orderBy: { submittedAt: 'desc' },
+      include: {
+        project: {
+          include: {
+            requirements: true,
+          },
+        },
+        versions: {
+          orderBy: { versionNumber: 'desc' },
+          include: {
+            executions: {
+              orderBy: { createdAt: 'desc' },
+              include: { testResults: true },
+            },
+            feedbacks: {
+              orderBy: { createdAt: 'desc' },
+            },
+          },
+        },
+        feedbacks: {
+          orderBy: { createdAt: 'desc' },
+        },
+      },
+    });
+
+    res.status(200).json({
+      success: true,
+      assignment: {
+        id: assignment.id,
+        projectId: assignment.projectId,
+        employeeProfileId: assignment.employeeProfileId,
+        status: assignment.status,
+        score: assignment.score,
+        assignedAt: assignment.assignedAt,
+      },
+      submission: submission || null,
+      project: assignment.project,
+      employee: assignment.employeeProfile,
     });
   } catch (error) {
     next(error);
