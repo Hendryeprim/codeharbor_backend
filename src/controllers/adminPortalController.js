@@ -1,5 +1,8 @@
 
- import bcrypt from 'bcryptjs';
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import bcrypt from 'bcryptjs';
 import prisma from '../database/prisma.js';
 import { createAuditLog } from '../utils/auditLogger.js';
 import { runIsolatedExecution } from '../services/isolatedExecutionService.js';
@@ -277,14 +280,19 @@ export const createEmployee = async (req, res, next) => {
       status,
     } = req.body;
 
-    if (!employeeId || !name || !email || !password || !department || !designation || !primarySkill) {
+    const rawPassword =
+      typeof password === 'string' && password.trim()
+        ? password
+        : crypto.randomBytes(9).toString('base64url').slice(0, 12);
+
+    if (!employeeId || !name || !email || !department || !designation || !primarySkill) {
       return res.status(400).json({
         success: false,
         message: 'All fields are required to create an employee account.',
       });
     }
 
-    if (confirmPassword && password !== confirmPassword) {
+    if (confirmPassword && password && password !== confirmPassword) {
       return res.status(400).json({
         success: false,
         message: 'Password and Confirm Password do not match.',
@@ -313,7 +321,7 @@ export const createEmployee = async (req, res, next) => {
       });
     }
 
-    const passwordHash = await bcrypt.hash(password, 10);
+    const passwordHash = await bcrypt.hash(rawPassword, 10);
 
     // Create User with role EMPLOYEE and EmployeeProfile
     const user = await prisma.user.create({
@@ -728,24 +736,106 @@ export const deleteEmployee = async (req, res, next) => {
     const employeeIdStr = profile.employeeId;
     const userId = profile.userId;
 
-    // 1. Remove any project submissions by this employee
-    await prisma.projectSubmission.deleteMany({
+    // Collect local files to unlink after DB transaction succeeds
+    const filesToDelete = [];
+    const empSubmissions = await prisma.projectSubmission.findMany({
       where: { employeeProfileId: profile.id },
-    }).catch(() => {});
-
-    // 2. Delete the employee profile (cascades to assignments, skillTracks, skillProgress, taskSubmissions)
-    await prisma.employeeProfile.delete({
-      where: { id: profile.id },
+      include: { versions: { select: { archivePath: true } } },
     });
-
-    // 3. Delete the user account if role is EMPLOYEE
-    if (profile.user && profile.user.role === 'EMPLOYEE') {
-      await prisma.user.delete({
-        where: { id: userId },
-      }).catch(() => {});
+    for (const sub of empSubmissions) {
+      for (const ver of sub.versions || []) {
+        if (ver.archivePath) filesToDelete.push(ver.archivePath);
+      }
     }
 
-    // 4. Audit Log
+    // Find projects created by this employee or exclusively assigned to this employee
+    const candidateProjects = await prisma.project.findMany({
+      where: {
+        OR: [
+          { createdById: userId },
+          { assignments: { some: { employeeProfileId: profile.id } } },
+        ],
+      },
+      include: {
+        assignments: { select: { employeeProfileId: true } },
+        submissions: {
+          include: { versions: { select: { archivePath: true } } },
+        },
+      },
+    });
+    const orphanProjectIds = candidateProjects
+      .filter(
+        (proj) =>
+          proj.createdById === userId ||
+          (proj.assignments.length > 0 && proj.assignments.every((a) => a.employeeProfileId === profile.id))
+      )
+      .map((proj) => proj.id);
+
+    for (const proj of candidateProjects) {
+      if (!orphanProjectIds.includes(proj.id)) continue;
+      for (const sub of proj.submissions || []) {
+        for (const ver of sub.versions || []) {
+          if (ver.archivePath) filesToDelete.push(ver.archivePath);
+        }
+      }
+    }
+
+    await prisma.$transaction(async (tx) => {
+      // 1. Delete all project submissions & orphan projects owned by/exclusive to this employee
+      await tx.projectSubmission.deleteMany({
+        where: {
+          OR: [
+            { employeeProfileId: profile.id },
+            ...(orphanProjectIds.length > 0 ? [{ projectId: { in: orphanProjectIds } }] : []),
+          ],
+        },
+      });
+      if (orphanProjectIds.length > 0) {
+        await tx.project.deleteMany({
+          where: { id: { in: orphanProjectIds } },
+        });
+      }
+
+      // 2. Delete employee skill submissions, tracks, progress, assignments, tasks & profile
+      await tx.skillTaskSubmission.deleteMany({ where: { employeeProfileId: profile.id } });
+      await tx.employeeSkillTrack.deleteMany({ where: { employeeProfileId: profile.id } });
+      await tx.employeeSkillProgress.deleteMany({ where: { employeeProfileId: profile.id } });
+      await tx.employeeSkill.deleteMany({ where: { employeeProfileId: profile.id } });
+      await tx.projectTask.deleteMany({ where: { employeeProfileId: profile.id } });
+      await tx.projectAssignment.deleteMany({ where: { employeeProfileId: profile.id } });
+      await tx.employeeProfile.delete({ where: { id: profile.id } });
+
+      // 3. Delete all user-level data (notifications, audit logs, orders/downloads/tickets, and user account)
+      if (profile.user && profile.user.role === 'EMPLOYEE') {
+        await tx.notification.deleteMany({ where: { userId } });
+        await tx.auditLog.deleteMany({
+          where: { OR: [{ userId }, { entityId: profile.id }] },
+        });
+        await tx.supportTicket.deleteMany({ where: { userId } });
+        await tx.download.deleteMany({ where: { userId } });
+        await tx.order.deleteMany({ where: { userId } });
+        await tx.user.delete({ where: { id: userId } });
+      }
+    });
+
+    // 4. Remove uploaded archives and task workspaces on disk
+    for (const fp of filesToDelete) {
+      try {
+        if (fp && fs.existsSync(fp)) fs.unlinkSync(fp);
+      } catch {}
+    }
+    const workspacesRoot = path.resolve(process.cwd(), 'storage', 'task_workspaces');
+    if (fs.existsSync(workspacesRoot)) {
+      for (const entry of fs.readdirSync(workspacesRoot)) {
+        if (entry.startsWith(`${userId}_`)) {
+          try {
+            fs.rmSync(path.join(workspacesRoot, entry), { recursive: true, force: true });
+          } catch {}
+        }
+      }
+    }
+
+    // 5. Audit Log (recorded against the admin who performed deletion)
     await createAuditLog({
       userId: req.user.id,
       action: 'EMPLOYEE_DELETED',
@@ -754,6 +844,7 @@ export const deleteEmployee = async (req, res, next) => {
       details: {
         employeeId: employeeIdStr,
         name: employeeName,
+        deletedProjectsCount: orphanProjectIds.length,
         deletedBy: req.user.name,
       },
       ipAddress: req.ip,
@@ -761,7 +852,7 @@ export const deleteEmployee = async (req, res, next) => {
 
     res.status(200).json({
       success: true,
-      message: `Employee "${employeeName}" (${employeeIdStr}) deleted successfully.`,
+      message: `Employee "${employeeName}" (${employeeIdStr}) and all associated data deleted permanently.`,
     });
   } catch (error) {
     next(error);

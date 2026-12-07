@@ -192,7 +192,12 @@ export const getSkillProjectTemplate = (skillNameOrSlug) => {
 /**
  * Shared helper: automatically create & assign a Technical Project matching the employee's skill
  */
-export const autoAssignSkillProjectToEmployee = async (employeeProfileId, skillName, adminUserId = null) => {
+export const autoAssignSkillProjectToEmployee = async () => {
+  // Disabled: employees should only see projects explicitly uploaded/assigned by Admin or themselves.
+  return null;
+};
+
+const _legacyAutoAssignUnused = async (employeeProfileId, skillName, adminUserId = null) => {
   if (!employeeProfileId) return null;
 
   const profile = await prisma.employeeProfile.findUnique({
@@ -349,13 +354,6 @@ export const syncEmployeePrimarySkillTrack = async (employeeProfileId, primarySk
         unlockedLevel: 'BASIC',
       },
     });
-  }
-
-  // Also auto-assign Technical Project for this employee
-  try {
-    await autoAssignSkillProjectToEmployee(employeeProfileId, trimmed, adminUserId);
-  } catch (err) {
-    console.warn('Auto-assign skill project warning:', err.message);
   }
 
   return matchedSkill;
