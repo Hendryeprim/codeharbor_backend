@@ -174,7 +174,28 @@ export const getMyProjects = async (req, res, next) => {
       orderBy: { assignedAt: 'desc' },
     });
 
-    const projects = assignments.map((a) => {
+    const LEGACY_AUTO_TITLES = new Set([
+      'Data Analytics & Business Intelligence Dashboard',
+      'Enterprise Oracle & PostgreSQL PL/SQL Stored Procedures Suite',
+      'Enterprise Banking & Relational Database System',
+      'Java Enterprise Microservices & Spring Boot System',
+      'Automated QA Test Suite & Quality Assurance Pipeline',
+      'Generative AI & Autonomous Agent Workflow System',
+      'Python Enterprise Backend & REST API Platform',
+    ]);
+
+    const visibleAssignments = assignments.filter((a) => {
+      const p = a.project;
+      if (!p) return false;
+      const isLegacyAuto =
+        LEGACY_AUTO_TITLES.has(p.title) &&
+        p.status === 'ASSIGNED' &&
+        (p.progress || 0) === 0 &&
+        (!p.submissions || p.submissions.length === 0);
+      return !isLegacyAuto;
+    });
+
+    const projects = visibleAssignments.map((a) => {
       const p = a.project;
       const latestSub = p.submissions[0] || null;
       const latestVer = latestSub?.versions[0] || null;
