@@ -158,6 +158,8 @@ export const getMyProjects = async (req, res, next) => {
           include: {
             requirements: true,
             submissions: {
+              where: { employeeProfileId: profile.id },
+              orderBy: { submittedAt: 'desc' },
               include: {
                 versions: {
                   orderBy: { versionNumber: 'desc' },
@@ -220,6 +222,10 @@ export const getMyProjects = async (req, res, next) => {
         completedRequirementsCount: p.requirements.filter((r) => r.isCompleted).length,
         currentVersion: latestVer ? `v${latestVer.versionNumber}` : null,
         liveDemoUrl: latestVer?.liveDemoUrl || null,
+        githubUrl: latestVer?.githubUrl || null,
+        readmeContent: latestVer?.readmeContent || null,
+        fileName: latestVer?.fileName || null,
+        submittedAt: latestVer?.createdAt || null,
         feedback: latestFeedback
           ? {
               status: latestFeedback.status,
@@ -434,7 +440,7 @@ export const uploadProjectSubmission = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'Employee profile not found.' });
     }
 
-    if (!file && !githubUrl && !liveDemoUrl) {
+    if (!file && !githubUrl && !liveDemoUrl && (!id || id === 'new')) {
       return res.status(400).json({
         success: false,
         message: 'Please provide either a project archive file (.zip, .tar, .rar) or a GitHub repository link.',
@@ -485,6 +491,20 @@ export const uploadProjectSubmission = async (req, res, next) => {
         return res.status(403).json({ success: false, message: 'Access denied. You are not assigned to this project.' });
       }
       targetProject = targetAssignment.project;
+
+      // Allow updating project metadata if employee edited fields in Upload modal
+      const metadataUpdates = {};
+      if (title && title.trim() && title.trim() !== targetProject.title) metadataUpdates.title = title.trim();
+      if (primarySkill && primarySkill.trim()) metadataUpdates.primarySkill = primarySkill.trim();
+      if (framework !== undefined && framework.trim()) metadataUpdates.framework = framework.trim();
+      if (database !== undefined && database.trim()) metadataUpdates.database = database.trim();
+      if (description !== undefined && description.trim()) metadataUpdates.description = description.trim();
+      if (Object.keys(metadataUpdates).length > 0) {
+        targetProject = await prisma.project.update({
+          where: { id: targetProject.id },
+          data: metadataUpdates,
+        });
+      }
     }
 
     // Find or create ProjectSubmission container
