@@ -750,11 +750,11 @@ export const deleteEmployee = async (req, res, next) => {
     const filesToDelete = [];
     const empSubmissions = await prisma.projectSubmission.findMany({
       where: { employeeProfileId: profile.id },
-      include: { versions: { select: { archivePath: true } } },
+      include: { versions: { select: { filePath: true } } },
     });
     for (const sub of empSubmissions) {
       for (const ver of sub.versions || []) {
-        if (ver.archivePath) filesToDelete.push(ver.archivePath);
+        if (ver.filePath) filesToDelete.push(ver.filePath);
       }
     }
 
@@ -769,7 +769,7 @@ export const deleteEmployee = async (req, res, next) => {
       include: {
         assignments: { select: { employeeProfileId: true } },
         submissions: {
-          include: { versions: { select: { archivePath: true } } },
+          include: { versions: { select: { filePath: true } } },
         },
       },
     });
@@ -785,7 +785,7 @@ export const deleteEmployee = async (req, res, next) => {
       if (!orphanProjectIds.includes(proj.id)) continue;
       for (const sub of proj.submissions || []) {
         for (const ver of sub.versions || []) {
-          if (ver.archivePath) filesToDelete.push(ver.archivePath);
+          if (ver.filePath) filesToDelete.push(ver.filePath);
         }
       }
     }
