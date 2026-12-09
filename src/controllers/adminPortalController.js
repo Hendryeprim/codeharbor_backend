@@ -9,7 +9,7 @@ import { runIsolatedExecution } from '../services/isolatedExecutionService.js';
 import { generateManagedProjectPreview } from '../services/managedProjectPreviewService.js';
 import { runIsolatedProjectExecution } from '../services/isolatedExecutionWorker.js';
 import { syncEmployeePrimarySkillTrack } from './skillTaskController.js';
-import { buildChatAttachment } from '../middleware/upload.js';
+import { buildChatAttachment, CHAT_UPLOADS_DIR } from '../middleware/upload.js';
 
 // ==========================================
 // 1. DASHBOARD & STATS
@@ -2624,6 +2624,33 @@ export const sendAdminChatMessage = async (req, res, next) => {
       success: true,
       message: mode === 'ALL' ? `Message sent to ${targetProfiles.length} employee(s).` : 'Message sent.',
       chatMessage: mapAuditLogToChatMessage(log, mode === 'ALL' ? 'ALL' : targetProfiles[0].id),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const deleteAdminChatMessage = async (req, res, next) => {
+  try {
+    const { messageId } = req.params;
+    const log = await prisma.auditLog.findUnique({ where: { id: messageId } });
+    if (!log || !['ADMIN_MESSAGE_SENT', 'EMPLOYEE_MESSAGE_SENT'].includes(log.action)) {
+      return res.status(404).json({ success: false, message: 'Message not found.' });
+    }
+
+    const attUrl = log.details?.attachment?.url;
+    if (attUrl && String(attUrl).startsWith('/uploads/chat/')) {
+      const filePath = path.join(CHAT_UPLOADS_DIR, path.basename(attUrl));
+      try {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } catch {}
+    }
+
+    await prisma.auditLog.delete({ where: { id: messageId } });
+
+    res.status(200).json({
+      success: true,
+      message: 'Message deleted successfully.',
     });
   } catch (error) {
     next(error);

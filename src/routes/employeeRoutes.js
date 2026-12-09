@@ -16,6 +16,7 @@ import {
   getMySentMessages,
   getEmployeeChatMessages,
   sendEmployeeChatMessage,
+  deleteEmployeeChatMessage,
   getMyProfile,
   updateMyProfile,
   getSubmissionExecution,
@@ -79,6 +80,7 @@ router.patch('/notifications/:id/read', markMyNotificationRead);
 // WhatsApp-style Employee <-> Admin Chat
 router.get('/chat/messages', getEmployeeChatMessages);
 router.post('/chat/send', uploadChatMedia.single('file'), sendEmployeeChatMessage);
+router.delete('/chat/messages/:messageId', deleteEmployeeChatMessage);
 
 // Profile (Primary skill is read-only)
 router.get('/profile', getMyProfile);

@@ -63,6 +63,7 @@ import {
   getAdminChatThreads,
   getAdminChatMessages,
   sendAdminChatMessage,
+  deleteAdminChatMessage,
   getAuditLogs,
 } from '../controllers/adminPortalController.js';
 import { uploadChatMedia } from '../middleware/upload.js';
@@ -154,6 +155,7 @@ router.get('/audit-logs', getAuditLogs);
 router.get('/chat/threads', getAdminChatThreads);
 router.get('/chat/messages/:employeeProfileId', getAdminChatMessages);
 router.post('/chat/send', uploadChatMedia.single('file'), sendAdminChatMessage);
+router.delete('/chat/messages/:messageId', deleteAdminChatMessage);
 
 // Products (Marketplace existing)
 router.get('/products', getAdminProducts);

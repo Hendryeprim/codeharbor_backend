@@ -4,7 +4,7 @@ import { analyzeProjectStructure, extractZipSafely } from '../services/isolatedE
 import { generateManagedProjectPreview } from '../services/managedProjectPreviewService.js';
 import { runIsolatedProjectExecution } from '../services/isolatedExecutionWorker.js';
 import { syncEmployeePrimarySkillTrack } from './skillTaskController.js';
-import { buildChatAttachment } from '../middleware/upload.js';
+import { buildChatAttachment, CHAT_UPLOADS_DIR } from '../middleware/upload.js';
 import path from 'path';
 import fs from 'fs';
 
@@ -1385,6 +1385,42 @@ export const sendEmployeeChatMessage = async (req, res, next) => {
         attachment,
         createdAt: log.createdAt,
       },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const deleteEmployeeChatMessage = async (req, res, next) => {
+  try {
+    const { messageId } = req.params;
+    const profile = await getAuthenticatedProfile(req.user.id);
+    if (!profile) {
+      return res.status(404).json({ success: false, message: 'Employee profile not found.' });
+    }
+
+    const log = await prisma.auditLog.findUnique({ where: { id: messageId } });
+    if (
+      !log ||
+      log.action !== 'EMPLOYEE_MESSAGE_SENT' ||
+      (log.userId !== req.user.id && log.entityId !== profile.id)
+    ) {
+      return res.status(404).json({ success: false, message: 'Message not found or access denied.' });
+    }
+
+    const attUrl = log.details?.attachment?.url;
+    if (attUrl && String(attUrl).startsWith('/uploads/chat/')) {
+      const filePath = path.join(CHAT_UPLOADS_DIR, path.basename(attUrl));
+      try {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } catch {}
+    }
+
+    await prisma.auditLog.delete({ where: { id: messageId } });
+
+    res.status(200).json({
+      success: true,
+      message: 'Message deleted.',
     });
   } catch (error) {
     next(error);
