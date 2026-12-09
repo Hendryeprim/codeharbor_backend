@@ -8,7 +8,7 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 
 import { config } from './config/index.js';
-import { PUBLIC_UPLOADS_DIR } from './middleware/upload.js';
+import { PUBLIC_UPLOADS_DIR, CHAT_UPLOADS_DIR } from './middleware/upload.js';
 import { PREVIEWS_DIR } from './services/previewService.js';
 import { notFoundHandler, errorHandler } from './middleware/errorHandler.js';
 
@@ -76,8 +76,9 @@ const authLimiter = rateLimit({
   },
 });
 
-// Serve only public images statically - strictly never private archives
+// Serve public images and chat media statically - strictly never private archives
 app.use('/uploads/images', express.static(PUBLIC_UPLOADS_DIR));
+app.use('/uploads/chat', express.static(CHAT_UPLOADS_DIR));
 
 // ─── MIME TYPES & PROJECT ASSET LOCATOR ─────────────────────────────────────────
 const MIME_TYPES = {

@@ -4,6 +4,7 @@ import { analyzeProjectStructure, extractZipSafely } from '../services/isolatedE
 import { generateManagedProjectPreview } from '../services/managedProjectPreviewService.js';
 import { runIsolatedProjectExecution } from '../services/isolatedExecutionWorker.js';
 import { syncEmployeePrimarySkillTrack } from './skillTaskController.js';
+import { buildChatAttachment } from '../middleware/upload.js';
 import path from 'path';
 import fs from 'fs';
 
@@ -1224,6 +1225,166 @@ export const deleteMySubmission = async (req, res, next) => {
     res.status(200).json({
       success: true,
       message: 'Submission deleted successfully.',
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// ==========================================
+// 9. WHATSAPP-STYLE EMPLOYEE <-> ADMIN CHAT
+// ==========================================
+export const getEmployeeChatMessages = async (req, res, next) => {
+  try {
+    const profile = await getAuthenticatedProfile(req.user.id);
+    if (!profile) {
+      return res.status(404).json({ success: false, message: 'Employee profile not found.' });
+    }
+
+    const [logs, systemNotifications] = await Promise.all([
+      prisma.auditLog.findMany({
+        where: { action: { in: ['ADMIN_MESSAGE_SENT', 'EMPLOYEE_MESSAGE_SENT'] } },
+        orderBy: { createdAt: 'asc' },
+        take: 500,
+      }),
+      prisma.notification.findMany({
+        where: {
+          userId: req.user.id,
+          type: { notIn: ['ADMIN_MESSAGE', 'ANNOUNCEMENT'] },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 30,
+      }),
+    ]);
+
+    const messages = [];
+    for (const log of logs) {
+      const d = log.details || {};
+      if (log.action === 'ADMIN_MESSAGE_SENT') {
+        const recs = Array.isArray(d.recipients) ? d.recipients : [];
+        const isForMe =
+          String(d.recipientMode || '').toUpperCase() === 'ALL' ||
+          recs.some((r) => r?.profileId === profile.id || r?.userId === req.user.id);
+        if (isForMe) {
+          const title = String(d.title || '').trim();
+          messages.push({
+            id: log.id,
+            senderRole: 'ADMIN',
+            senderName: d.senderName || 'CoderHarbor Admin',
+            recipientMode: d.recipientMode || 'SELECTED',
+            title: title && title !== 'Chat Message' && title !== 'Message from Admin' ? title : '',
+            text: String(d.message || '').trim(),
+            attachment: d.attachment || null,
+            createdAt: log.createdAt,
+          });
+        }
+      } else if (log.action === 'EMPLOYEE_MESSAGE_SENT') {
+        const pid = d.fromProfileId || log.entityId;
+        if (pid === profile.id || log.userId === req.user.id) {
+          const title = String(d.title || '').trim();
+          messages.push({
+            id: log.id,
+            senderRole: 'EMPLOYEE',
+            senderName: profile.user.name,
+            recipientMode: 'SELECTED',
+            title: title && title !== 'Chat Message' && title !== 'Message from Employee' ? title : '',
+            text: String(d.message || '').trim(),
+            attachment: d.attachment || null,
+            createdAt: log.createdAt,
+          });
+        }
+      }
+    }
+
+    await prisma.notification.updateMany({
+      where: {
+        userId: req.user.id,
+        isRead: false,
+        type: { in: ['ADMIN_MESSAGE', 'ANNOUNCEMENT'] },
+      },
+      data: { isRead: true },
+    }).catch(() => {});
+
+    res.status(200).json({
+      success: true,
+      messages,
+      systemNotifications,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const sendEmployeeChatMessage = async (req, res, next) => {
+  try {
+    const profile = await getAuthenticatedProfile(req.user.id);
+    if (!profile) {
+      return res.status(404).json({ success: false, message: 'Employee profile not found.' });
+    }
+
+    const cleanMessage = String(req.body?.message || '').trim();
+    const cleanTitle = String(req.body?.title || '').trim() || 'Message from Employee';
+    const attachment = buildChatAttachment(req.file);
+
+    if (!cleanMessage && !attachment) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please enter a message or attach a photo, video, PDF, or document.',
+      });
+    }
+
+    const admins = await prisma.user.findMany({
+      where: { role: 'ADMIN', status: 'ACTIVE' },
+      select: { id: true, name: true },
+    });
+    if (admins.length === 0) {
+      return res.status(404).json({ success: false, message: 'No active Admin accounts found.' });
+    }
+
+    const senderTag = `${profile.user.name} (${profile.employeeId})`;
+    const notifBody =
+      cleanMessage ||
+      (attachment ? `Sent ${attachment.kind}: ${attachment.name}` : 'New message from employee');
+
+    await prisma.notification.createMany({
+      data: admins.map((adm) => ({
+        userId: adm.id,
+        title: `[From ${senderTag}]`,
+        message: notifBody,
+        type: 'EMPLOYEE_MESSAGE',
+        link: `/admin/notifications?replyTo=${profile.id}`,
+      })),
+    });
+
+    const log = await createAuditLog({
+      userId: req.user.id,
+      action: 'EMPLOYEE_MESSAGE_SENT',
+      entity: 'Notification',
+      entityId: profile.id,
+      details: {
+        fromProfileId: profile.id,
+        fromName: profile.user.name,
+        employeeId: profile.employeeId,
+        primarySkill: profile.primarySkill,
+        title: cleanTitle,
+        message: cleanMessage,
+        attachment,
+      },
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json({
+      success: true,
+      message: 'Message sent to Admin!',
+      chatMessage: {
+        id: log.id,
+        senderRole: 'EMPLOYEE',
+        senderName: profile.user.name,
+        title: '',
+        text: cleanMessage,
+        attachment,
+        createdAt: log.createdAt,
+      },
     });
   } catch (error) {
     next(error);

@@ -14,6 +14,8 @@ import {
   markAllMyNotificationsRead,
   sendAdminMessage,
   getMySentMessages,
+  getEmployeeChatMessages,
+  sendEmployeeChatMessage,
   getMyProfile,
   updateMyProfile,
   getSubmissionExecution,
@@ -38,7 +40,7 @@ import {
   createTaskVenv,
 } from '../controllers/skillTaskController.js';
 import { authenticate, requireEmployee } from '../middleware/auth.js';
-import { uploadProjectArchive } from '../middleware/upload.js';
+import { uploadProjectArchive, uploadChatMedia } from '../middleware/upload.js';
 
 const router = express.Router();
 
@@ -73,6 +75,10 @@ router.get('/notifications/sent', getMySentMessages);
 router.post('/notifications/send', sendAdminMessage);
 router.patch('/notifications/read-all', markAllMyNotificationsRead);
 router.patch('/notifications/:id/read', markMyNotificationRead);
+
+// WhatsApp-style Employee <-> Admin Chat
+router.get('/chat/messages', getEmployeeChatMessages);
+router.post('/chat/send', uploadChatMedia.single('file'), sendEmployeeChatMessage);
 
 // Profile (Primary skill is read-only)
 router.get('/profile', getMyProfile);

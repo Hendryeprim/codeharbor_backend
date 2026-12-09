@@ -60,8 +60,12 @@ import {
   deleteSentAdminMessage,
   sendEmployeeMessage,
   getSentEmployeeMessages,
+  getAdminChatThreads,
+  getAdminChatMessages,
+  sendAdminChatMessage,
   getAuditLogs,
 } from '../controllers/adminPortalController.js';
+import { uploadChatMedia } from '../middleware/upload.js';
 import {
   getAdminSkills,
   createAdminSkill,
@@ -145,6 +149,11 @@ router.patch('/notifications/:id/read', markNotificationRead);
 router.delete('/notifications/sent/:id', deleteSentAdminMessage);
 router.delete('/notifications/:id', deleteAdminNotification);
 router.get('/audit-logs', getAuditLogs);
+
+// WhatsApp-style Admin <-> Employee Chat
+router.get('/chat/threads', getAdminChatThreads);
+router.get('/chat/messages/:employeeProfileId', getAdminChatMessages);
+router.post('/chat/send', uploadChatMedia.single('file'), sendAdminChatMessage);
 
 // Products (Marketplace existing)
 router.get('/products', getAdminProducts);
