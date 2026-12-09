@@ -1,6 +1,7 @@
 import jwt from 'jsonwebtoken';
 import { config } from '../config/index.js';
 import prisma from '../database/prisma.js';
+import { markUserOnline } from '../utils/presenceStore.js';
 
 export const authenticate = async (req, res, next) => {
   try {
@@ -54,6 +55,7 @@ export const authenticate = async (req, res, next) => {
     }
 
     req.user = user;
+    markUserOnline(user.id, user.role);
     next();
   } catch (error) {
     if (error.name === 'TokenExpiredError') {

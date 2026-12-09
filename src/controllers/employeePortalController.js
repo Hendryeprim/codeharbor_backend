@@ -5,6 +5,7 @@ import { generateManagedProjectPreview } from '../services/managedProjectPreview
 import { runIsolatedProjectExecution } from '../services/isolatedExecutionWorker.js';
 import { syncEmployeePrimarySkillTrack } from './skillTaskController.js';
 import { buildChatAttachment, CHAT_UPLOADS_DIR } from '../middleware/upload.js';
+import { isAnyAdminOnline } from '../utils/presenceStore.js';
 import path from 'path';
 import fs from 'fs';
 
@@ -1309,6 +1310,7 @@ export const getEmployeeChatMessages = async (req, res, next) => {
       success: true,
       messages,
       systemNotifications,
+      adminOnline: isAnyAdminOnline(),
     });
   } catch (error) {
     next(error);

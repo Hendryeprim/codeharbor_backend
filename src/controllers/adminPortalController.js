@@ -10,6 +10,7 @@ import { generateManagedProjectPreview } from '../services/managedProjectPreview
 import { runIsolatedProjectExecution } from '../services/isolatedExecutionWorker.js';
 import { syncEmployeePrimarySkillTrack } from './skillTaskController.js';
 import { buildChatAttachment, CHAT_UPLOADS_DIR } from '../middleware/upload.js';
+import { isUserOnline, getUserLastSeen } from '../utils/presenceStore.js';
 
 // ==========================================
 // 1. DASHBOARD & STATS
@@ -254,6 +255,8 @@ export const getAllEmployees = async (req, res, next) => {
         assignedProjects: assignedCount,
         completedProjects: completedCount,
         averageScore: avgScore,
+        isOnline: isUserOnline(p.userId),
+        lastSeenAt: getUserLastSeen(p.userId),
       };
     });
 
@@ -2448,6 +2451,8 @@ export const getAdminChatThreads = async (req, res, next) => {
           avatar: p.user?.avatar || null,
           primarySkill: p.primarySkill,
           designation: p.designation,
+          isOnline: isUserOnline(p.userId),
+          lastSeenAt: getUserLastSeen(p.userId),
           unreadCount: unreadByProfile.get(p.id) || 0,
           lastMessage: last
             ? last.text || (last.attachment ? `Sent ${last.attachment.kind}: ${last.attachment.name}` : last.title)
