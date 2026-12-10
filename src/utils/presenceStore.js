@@ -1,4 +1,4 @@
-const ONLINE_WINDOW_MS = 90 * 1000; // 90 seconds active window
+const ONLINE_WINDOW_MS = 35 * 1000; // 35 seconds active window
 
 const userPresenceMap = new Map();
 

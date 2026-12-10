@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import prisma from '../database/prisma.js';
 import { config } from '../config/index.js';
+import { markUserOffline } from '../utils/presenceStore.js';
 
 export const register = async (req, res, next) => {
   try {
@@ -212,7 +213,14 @@ export const getMe = async (req, res, next) => {
 };
 
 export const logout = async (req, res) => {
-  // Stateless JWT: client discards token
+  try {
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      const token = authHeader.split(' ')[1];
+      const decoded = jwt.verify(token, config.jwtSecret);
+      if (decoded?.id) markUserOffline(decoded.id);
+    }
+  } catch {}
   res.status(200).json({
     success: true,
     message: 'Logged out successfully.',
